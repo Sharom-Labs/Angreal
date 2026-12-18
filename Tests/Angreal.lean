@@ -73,3 +73,17 @@ example (x y : ℚ) : x = y → y ^ 2 = x ^ 2 := by
 set_option angreal.oracle "unconfigured" in
 example {R : Type} [CommRing R] (x y : R) (h : x = y) : x ^ 2 = y ^ 2 := by
   linear_combination (x + y) * h
+
+def scaled (x : ℚ) (_nonneg : 0 ≤ x * x) : ℚ := x
+
+-- Suggestions print proofs inside atoms rather than `⋯`, even when the user's
+-- options would hide them.
+/--
+info: Try this:
+  [apply] linear_combination (scaled x (mul_self_nonneg x)) * h
+-/
+#guard_msgs in
+set_option pp.proofs false in
+set_option pp.mvars false in
+example (x : ℚ) (h : x = 0) : scaled x (mul_self_nonneg x) * x = 0 := by
+  angreal only [h]

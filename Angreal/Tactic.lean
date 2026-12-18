@@ -119,6 +119,19 @@ private def combination (atoms proofs : Array (TSyntax `term))
   | none => `(tactic| linear_combination)
   | some term => `(tactic| linear_combination $term:term)
 
+/-- Suggestions are printed under fixed options, whatever the user has set: no
+`⋯` for proofs or large terms, and named metavariables, so that the printed line
+is the one that elaborates. -/
+private def suggestionOptions : Options :=
+  ({} : Options)
+    |>.setBool `pp.proofs true
+    |>.setBool `pp.deepTerms true
+    |>.set `pp.maxSteps (1000000 : Nat)
+    |>.setBool `pp.mvars true
+
+private def delabForSuggestion (expression : Expr) : MetaM (TSyntax `term) :=
+  withOptions (fun _ => suggestionOptions) do return ⟨← PrettyPrinter.delab expression⟩
+
 /-- Replay a certificate on `goal` and return the checked `linear_combination`
 line, wrapped in `expose_names` when it prints a name that only exposure makes
 accessible. Throws if Lean rejects it. -/
@@ -137,8 +150,8 @@ private def replay (goal : MVarId) (atoms : Array Expr) (equations : Array Equat
       renamed := renamed.push declaration.userName
   replaceMainGoal [namedGoal]
   withMainContext do
-    let atomTerms ← atoms.mapM fun atom => return ⟨← PrettyPrinter.delab atom⟩
-    let proofs ← equations.mapM fun equation => return ⟨← PrettyPrinter.delab equation.proof⟩
+    let atomTerms ← atoms.mapM fun atom => delabForSuggestion atom
+    let proofs ← equations.mapM fun equation => delabForSuggestion equation.proof
     let certificate ← liftMacroM (combination atomTerms proofs cofactors)
     try
       -- `linear_combination` elaborates its argument with the ambient
