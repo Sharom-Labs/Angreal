@@ -186,13 +186,12 @@ elab_rules : tactic
     let equations ← collect carrier (terms.map (·.getElems))
     let (atoms, input) ← request lhs rhs equations
     let candidate ← requestCertificate input atoms.size equations.size
-    -- A cached certificate that no longer checks (a corrupt entry, or an oracle
-    -- fixed without a version change) is dropped, and the oracle asked once.
+    -- A cached certificate may fail for this carrier but replay elsewhere.
+    -- Retry without reading the cache; only a checked fresh result replaces it.
     let (candidate, suggestion) ← try
         pure (candidate, ← replay goal atoms equations candidate.value)
       catch error =>
         unless candidate.cached do throw error
-        dropCached candidate
         let fresh ← requestCertificate input atoms.size equations.size (readCached := false)
         pure (fresh, ← replay goal atoms equations fresh.value)
     cacheAccepted candidate

@@ -4,6 +4,7 @@ public meta import Angreal.Protocol
 public meta import Lean.CoreM
 public meta import Std.Sync.Mutex
 public meta import Lean.Util.Path
+public meta import Std.Time.DateTime.Timestamp
 
 public meta section
 
@@ -52,7 +53,8 @@ private initialize activeSession : Std.Mutex (Option Session) ← Std.Mutex.new 
 
 /-- The Lake workspace that owns the file being elaborated: the nearest directory
 with a lakefile, or the workspace above it when that directory is a dependency
-under `.lake/packages`. Falls back to the working directory. -/
+under `.lake/packages`. Without a Lake workspace, do not start an oracle
+or read/write a project cache in an unrelated directory. -/
 private def projectRoot : CoreM System.FilePath := do
   let workingDirectory ← IO.currentDir
   let file : System.FilePath := ⟨← getFileName⟩
@@ -68,7 +70,7 @@ private def projectRoot : CoreM System.FilePath := do
       return current
     if current.parent == some current then break
     directory := current.parent
-  return workingDirectory
+  throwError "angreal: no Lake workspace owns this file; add a lakefile.lean or lakefile.toml to your project"
 
 /-- The Sage oracle shipped with this package, found from where Lean loaded
 `Angreal.Transport`: `<package>/.lake/build/lib/lean/Angreal/Transport.olean`. -/
@@ -93,7 +95,7 @@ private def configuration (project : System.FilePath) : CoreM Launch := do
   if !command.isEmpty then return ⟨name, command, #[], project⟩
   if name == "sage" then
     let script ← bundledSageScript
-    return ⟨name, "/usr/local/bin/sage", #["-python", script.toString], project⟩
+    return ⟨name, "sage", #["-python", script.toString], project⟩
   throwError "angreal: set angreal.oracleCommand to the executable for '{name}'"
 
 private def readFrame (handle : IO.FS.Handle) : IO ByteArray := do
@@ -178,7 +180,8 @@ structure Candidate where
   cached : Bool
 
 /-- The key omits the oracle version so that a cache hit needs no running oracle:
-every hit is checked again, and a rejected entry is dropped and refetched. -/
+every hit is checked again, and a rejected entry is bypassed for the retry.
+It may still be useful for another carrier, so only a checked write replaces it. -/
 private def cacheKey (name : String) (input : Json) : Json :=
   Json.mkObj [("protocol", toJson protocol), ("kind", toJson idealMembership),
     ("name", toJson name), ("input", input)]
@@ -194,24 +197,38 @@ private def readCache (path : System.FilePath) (key : Json) : IO (Option Json) :
     return (field entry "certificate").toOption
   catch _ => return none
 
+/-- Sweep abandoned writes, not live temporaries or published entries. A day
+is far longer than an ordinary write and tolerates suspended elaborators. -/
+private def sweepTemps (directory : System.FilePath) : IO Unit := do
+  let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
+  for entry in ← directory.readDir do
+    if entry.fileName.startsWith "tmp-" then
+      try
+        let metadata ← entry.path.symlinkMetadata
+        if metadata.type == .file && now - metadata.modified.sec >= 86400 then
+          IO.FS.removeFile entry.path
+      catch _ => pure ()
+
 /-- Write only after `linear_combination` accepts the certificate. A cache failure
 is not an oracle or proof failure. The full key is checked on every read. -/
 def cacheAccepted (candidate : Candidate) : IO Unit := do
   unless candidate.writeCache do return
   let some directory := candidate.path.parent | return
-  let temporary := directory / s!"tmp-{← IO.monoNanosNow}"
   try
     IO.FS.createDirAll directory
-    IO.FS.writeFile temporary (Json.mkObj [("key", candidate.key),
-      ("version", toJson candidate.version), ("certificate", candidate.value)]).compress
-    IO.FS.rename temporary candidate.path
-  catch _ =>
-    try IO.FS.removeFile temporary catch _ => pure ()
-
-/-- Remove a cached certificate that Lean rejected, so the oracle is asked again. -/
-def dropCached (candidate : Candidate) : IO Unit := do
-  if candidate.cached then
-    try IO.FS.removeFile candidate.path catch _ => pure ()
+    try
+      sweepTemps directory
+    catch _ => pure ()
+    let suffix := String.intercalate "-" ((← IO.getRandomBytes 16).data.toList.map toString)
+    let temporary := directory / s!"tmp-{← IO.Process.getPID}-{suffix}"
+    try
+      IO.FS.writeFile temporary (Json.mkObj [("key", candidate.key),
+        ("version", toJson candidate.version), ("certificate", candidate.value)]).compress
+      IO.FS.rename temporary candidate.path
+    finally
+      if ← temporary.pathExists then
+        IO.FS.removeFile temporary
+  catch _ => pure ()
 
 /-- Serialize exchanges so concurrent elaborators cannot consume another tactic's
 response. Switching configuration retires the previous child. -/

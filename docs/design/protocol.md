@@ -96,7 +96,9 @@ successful certificates by protocol, kind, canonical input hash (excluding
 `id`), and oracle name; a client may consult its cache before starting an
 oracle, so the key need not include the version, which it learns only from the
 handshake. Revalidate cached certificates in Lean, just like fresh ones, and
-drop an entry that fails, asking the oracle again. Do not cache transport errors.
+bypass an entry that fails for this goal, asking the oracle again. Replace it
+only if the new certificate checks: another carrier or reader may still rely
+on it. Do not cache transport errors.
 
 New kinds can use the same envelope with their own `input` and `certificate`
 schemas: for example witnesses (antiderivatives, roots), counterexamples, and

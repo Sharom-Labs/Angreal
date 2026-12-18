@@ -30,7 +30,11 @@ for line in sys.stdin:
             while True:
                 time.sleep(60)
         reply.update(type="response", kind=request["kind"], status="ok")
-        if exponent == 7:
+        if os.getenv("ANGREAL_FIXTURE_INVALID_CERTIFICATE"):
+            reply.update(certificate={"cofactors": [[["2", []]]]})
+        elif exponent == 16:
+            reply.update(certificate={"cofactors": [[["1/2", [[0, 15]]]]]})
+        elif exponent == 7:
             reply.update(status="error", error={"code": "resource_limit", "message": "fixture exhausted"})
         elif exponent == 8:
             reply.update(status="not_found")

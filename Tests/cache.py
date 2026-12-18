@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -27,18 +28,31 @@ example (y : ℚ) (hy : y = 0) : y ^ 2 = 0 := by angreal only [hy]
 example (x : ℚ) (h : x = 0) : x ^ 12 = 0 := by angreal only [h]
 """)
 
-    def run(version, command=fixture):
+    def run(version, command=fixture, *, bad_certificate=False, error=None):
         result = subprocess.run(
             ["lean", f"-Dangreal.oracleCommand={command}", str(code)], cwd=elsewhere,
-            env={**os.environ, "ANGREAL_FIXTURE_LOG": str(log), "ANGREAL_FIXTURE_VERSION": version},
+            env={**os.environ, "ANGREAL_FIXTURE_LOG": str(log), "ANGREAL_FIXTURE_VERSION": version,
+                 "ANGREAL_FIXTURE_INVALID_CERTIFICATE": "1" if bad_certificate else ""},
             capture_output=True, text=True, timeout=90,
         )
-        assert result.returncode == 0, result.stdout + result.stderr
+        if error:
+            assert result.returncode != 0 and error in result.stdout, result
+        else:
+            assert result.returncode == 0, result.stdout + result.stderr
 
     def requests():
         return [line.split() for line in log.read_text().splitlines()]
 
+    directory = project / ".lake/angreal"
+    directory.mkdir(parents=True)
+    stale, recent = (directory / name for name in ("tmp-abandoned", "tmp-live"))
+    for temporary in (stale, recent):
+        temporary.write_text("partial write")
+    old = time.time() - 2 * 24 * 60 * 60
+    os.utime(stale, (old, old))
     run("first")
+    assert not stale.exists() and recent.read_text() == "partial write"
+    assert list(directory.glob("tmp-*")) == [recent]
     first = requests()
     assert len(first) == 2 and first[0][0] == first[1][0], first
     assert [row[1:] for row in first] == [["2", "1"], ["12", "2"]], first
@@ -51,18 +65,58 @@ example (x : ℚ) (h : x = 0) : x ^ 12 = 0 := by angreal only [h]
     assert len(cache) == 2, cache
     assert not (elsewhere / ".lake").exists()
     assert all(json.loads(path.read_text())["version"] == "first" for path in cache), cache
-    # Syntactically valid, but not a certificate. Lean rejects the replay, drops
-    # the entry, and asks the oracle once per key.
+    # Syntactically valid, but not a certificate. On a failed refetch, the
+    # reader must not delete the shared path (it may now hold a newer entry).
     wrong = {"cofactors": [[["1", []]]]}
     for path in cache:
         entry = json.loads(path.read_text())
         entry["certificate"] = wrong
         path.write_text(json.dumps(entry))
+    snapshots = {path: path.read_bytes() for path in cache}
+    run("second", bad_certificate=True, error="Lean rejected the oracle certificate")
+    assert {path: path.read_bytes() for path in cache} == snapshots
+    assert len(requests()) == 5, requests()
     run("second")
-    assert len(requests()) == 4, requests()
+    assert len(requests()) == 7, requests()
     for path in cache:
         entry = json.loads(path.read_text())
         assert entry["certificate"] != wrong and entry["version"] == "second", entry
+
+    # Both carriers send the same polynomial shape, but 1/2 is only usable
+    # in the rational replay. The integer failure must leave the Q hit intact.
+    prefix = """module
+import Angreal
+import Mathlib.Algebra.Field.Rat
+import Mathlib.Algebra.Ring.Int.Defs
+set_option angreal.oracle "fixture"
+"""
+    rational = "example (x : ℚ) (h : 2*x = 0) : x ^ 16 = 0 := by angreal only [h]\n"
+    integer = rational.replace("ℚ", "ℤ")
+    code.write_text(prefix + rational)
+    run("rational")
+    before = requests()
+    code.write_text(prefix + integer)
+    run("integer", error="Lean rejected the oracle certificate")
+    assert len(requests()) == len(before) + 1, requests()
+    code.write_text(prefix + rational)
+    run("offline", command=project / "missing-oracle")
+
+
+with tempfile.TemporaryDirectory() as temporary:
+    outside = Path(temporary)
+    code = outside / "Outside.lean"
+    code.write_text("""module
+import Angreal
+import Mathlib.Algebra.Field.Rat
+set_option angreal.oracle "fixture"
+example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by angreal only [h]
+""")
+    result = subprocess.run(
+        ["lean", f"-Dangreal.oracleCommand={ROOT / 'Tests/fake_oracle.py'}", str(code)],
+        cwd=outside, capture_output=True, text=True, timeout=90,
+    )
+    assert result.returncode != 0 and "no Lake workspace" in result.stdout, result
+    assert not (outside / ".lake").exists()
 
 print("Cache checks passed (session reuse, disk hit without an oracle, rejected entry refetched).")
 
