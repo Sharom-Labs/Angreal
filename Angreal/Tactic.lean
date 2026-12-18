@@ -119,6 +119,48 @@ private def combination (atoms proofs : Array (TSyntax `term))
   | none => `(tactic| linear_combination)
   | some term => `(tactic| linear_combination $term:term)
 
+/-- Replay a certificate on `goal` and return the checked `linear_combination`
+line, wrapped in `expose_names` when it prints a name that only exposure makes
+accessible. Throws if Lean rejects it. -/
+private def replay (goal : MVarId) (atoms : Array Expr) (equations : Array Equation)
+    (value : Json) : TacticM (TSyntax `tactic) := do
+  let cofactors ← match parseCertificate atoms.size equations.size value with
+    | .ok value => pure value
+    | .error error => throwError "angreal: invalid certificate: {error}"
+  let original ← getLCtx
+  let namedGoal ← goal.exposeNames
+  -- Only names the certificate prints need `expose_names`; anonymous instance
+  -- binders such as `[CommRing R]` are renamed too, but never printed.
+  let mut renamed : Array Name := #[]
+  for declaration in (← namedGoal.getDecl).lctx do
+    if (original.get! declaration.fvarId).userName != declaration.userName then
+      renamed := renamed.push declaration.userName
+  replaceMainGoal [namedGoal]
+  withMainContext do
+    let atomTerms ← atoms.mapM fun atom => return ⟨← PrettyPrinter.delab atom⟩
+    let proofs ← equations.mapM fun equation => return ⟨← PrettyPrinter.delab equation.proof⟩
+    let certificate ← liftMacroM (combination atomTerms proofs cofactors)
+    try
+      -- `linear_combination` elaborates its argument with the ambient
+      -- `errToSorry`, which `withoutRecover` does not clear.
+      Term.withoutErrToSorry <| withoutRecover <| evalTactic certificate
+      unless ← namedGoal.isAssigned do throwError "certificate did not close the goal"
+      -- An elaboration error leaves a synthetic `sorry`, or a hole that the
+      -- end of the declaration turns into one.
+      let proof ← instantiateMVars (.mvar namedGoal)
+      let mut known ← getMVars (← namedGoal.getType)
+      for equation in equations do
+        known := known ++ (← getMVars equation.proof)
+      if proof.hasSyntheticSorry || (← getMVars proof).any (!known.contains ·) then
+        throwError "certificate elaborated with errors"
+      -- An assigned goal can still refer to unsolved subgoals.
+      unless (← getGoals).isEmpty do throwError "certificate left goals unsolved"
+    catch error =>
+      throwError "angreal: Lean rejected the oracle certificate\n{error.toMessageData}"
+    let needsExposedNames := (certificate.raw.find? fun node =>
+      node.isIdent && renamed.any (·.isPrefixOf node.getId)).isSome
+    if needsExposedNames then `(tactic| (expose_names; $certificate)) else pure certificate
+
 /-- Ask the configured local oracle for an ideal-membership certificate,
 then run and suggest the corresponding `linear_combination` proof. -/
 syntax (name := angreal) "angreal" (" only " "[" term,* "]")? : tactic
@@ -131,44 +173,16 @@ elab_rules : tactic
     let equations ← collect carrier (terms.map (·.getElems))
     let (atoms, input) ← request lhs rhs equations
     let candidate ← requestCertificate input atoms.size equations.size
-    let cofactors ← match parseCertificate atoms.size equations.size candidate.value with
-      | .ok value => pure value
-      | .error error => throwError "angreal: invalid certificate: {error}"
-    let original ← getLCtx
-    let namedGoal ← goal.exposeNames
-    -- Only names the certificate prints need `expose_names`; anonymous instance
-    -- binders such as `[CommRing R]` are renamed too, but never printed.
-    let mut renamed : Array Name := #[]
-    for declaration in (← namedGoal.getDecl).lctx do
-      if (original.get! declaration.fvarId).userName != declaration.userName then
-        renamed := renamed.push declaration.userName
-    replaceMainGoal [namedGoal]
-    withMainContext do
-      let atomTerms ← atoms.mapM fun atom => return ⟨← PrettyPrinter.delab atom⟩
-      let proofs ← equations.mapM fun equation => return ⟨← PrettyPrinter.delab equation.proof⟩
-      let certificate ← liftMacroM (combination atomTerms proofs cofactors)
-      try
-        -- `linear_combination` elaborates its argument with the ambient
-        -- `errToSorry`, which `withoutRecover` does not clear.
-        Term.withoutErrToSorry <| withoutRecover <| evalTactic certificate
-        unless ← namedGoal.isAssigned do throwError "certificate did not close the goal"
-        -- An elaboration error leaves a synthetic `sorry`, or a hole that the
-        -- end of the declaration turns into one.
-        let proof ← instantiateMVars (.mvar namedGoal)
-        let mut known ← getMVars (← namedGoal.getType)
-        for equation in equations do
-          known := known ++ (← getMVars equation.proof)
-        if proof.hasSyntheticSorry || (← getMVars proof).any (!known.contains ·) then
-          throwError "certificate elaborated with errors"
-        -- An assigned goal can still refer to unsolved subgoals.
-        unless (← getGoals).isEmpty do throwError "certificate left goals unsolved"
+    -- A cached certificate that no longer checks (a corrupt entry, or an oracle
+    -- fixed without a version change) is dropped, and the oracle asked once.
+    let (candidate, suggestion) ← try
+        pure (candidate, ← replay goal atoms equations candidate.value)
       catch error =>
-        throwError "angreal: Lean rejected the oracle certificate\n{error.toMessageData}"
-      cacheAccepted candidate
-      let needsExposedNames := (certificate.raw.find? fun node =>
-        node.isIdent && renamed.any (·.isPrefixOf node.getId)).isSome
-      let suggestion ← if needsExposedNames then `(tactic| (expose_names; $certificate))
-        else pure certificate
-      Lean.Meta.Tactic.TryThis.addSuggestion token suggestion (origSpan? := (← getRef))
+        unless candidate.cached do throw error
+        dropCached candidate
+        let fresh ← requestCertificate input atoms.size equations.size (readCached := false)
+        pure (fresh, ← replay goal atoms equations fresh.value)
+    cacheAccepted candidate
+    Lean.Meta.Tactic.TryThis.addSuggestion token suggestion (origSpan? := (← getRef))
 
 end Angreal

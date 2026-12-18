@@ -140,6 +140,8 @@ structure Candidate where
   path : System.FilePath
   key : Json
   writeCache : Bool
+  /-- Read from the cache rather than from the oracle. -/
+  cached : Bool
 
 private def cacheKey (identity : OracleIdentity) (input : Json) : Json :=
   Json.mkObj [("protocol", toJson protocol), ("kind", toJson idealMembership),
@@ -170,9 +172,15 @@ def cacheAccepted (candidate : Candidate) : IO Unit := do
   catch _ =>
     try IO.FS.removeFile temporary catch _ => pure ()
 
+/-- Remove a cached certificate that Lean rejected, so the oracle is asked again. -/
+def dropCached (candidate : Candidate) : IO Unit := do
+  if candidate.cached then
+    try IO.FS.removeFile candidate.path catch _ => pure ()
+
 /-- Serialize exchanges so concurrent elaborators cannot consume another tactic's
 response. Switching configuration retires the previous child. -/
-def requestCertificate (input : Json) (variables hypotheses : Nat) : CoreM Candidate := do
+def requestCertificate (input : Json) (variables hypotheses : Nat) (readCached := true) :
+    CoreM Candidate := do
   let launch ← configuration
   let useCache := angreal.cache.get (← getOptions)
   repeat
@@ -190,10 +198,10 @@ def requestCertificate (input : Json) (variables hypotheses : Nat) : CoreM Candi
       set (some session)
       let key := cacheKey session.identity input
       let path := launch.project / ".lake" / "angreal" / s!"{hash key.compress}.json"
-      if useCache then
+      if useCache && readCached then
         if let some value ← readCache path key then
           if (parseCertificate variables hypotheses value).isOk then
-            return .ok ⟨value, path, key, false⟩
+            return .ok ⟨value, path, key, false, true⟩
       let id ← session.nextId.modifyGet fun n => (toString n, n + 1)
       let correlated ← IO.mkRef false
       let answer ← try
@@ -210,7 +218,7 @@ def requestCertificate (input : Json) (variables hypotheses : Nat) : CoreM Candi
           set (none : Option Session)
           terminate session.child
       match answer with
-      | .certificate value => return .ok ⟨value, path, key, useCache⟩
+      | .certificate value => return .ok ⟨value, path, key, useCache, false⟩
       | .rejected reason => return .error reason
     match result with
     | some answer => return ← checked answer

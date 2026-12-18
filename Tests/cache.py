@@ -48,15 +48,18 @@ example (x : ℚ) (h : x = 0) : x ^ 12 = 0 := by angreal only [h]
     assert len(requests()) == 4, requests()
     cache = list((project / ".lake/angreal").glob("*.json"))
     assert len(cache) == 4, cache
-    # Syntactically valid, but not a certificate. Replaying it in Lean must fail.
+    # Syntactically valid, but not a certificate. Lean rejects the replay, drops
+    # the entry, and asks the oracle once per key.
     for path in cache:
         entry = json.loads(path.read_text())
         entry["certificate"] = {"cofactors": [[["1", []]]]}
         path.write_text(json.dumps(entry))
-    run("second", succeeds=False)
-    assert len(requests()) == 4, requests()
+    run("second")
+    assert len(requests()) == 6, requests()
+    repaired = [json.loads(path.read_text())["certificate"] for path in cache]
+    assert sum(c != {"cofactors": [[["1", []]]]} for c in repaired) == 2, repaired
 
-print("Cache checks passed (session reuse, disk hit, version miss, wrong certificate rejected).")
+print("Cache checks passed (session reuse, disk hit, version miss, rejected entry refetched).")
 
 with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as temporary:
     project = Path(temporary)
