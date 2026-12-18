@@ -76,3 +76,8 @@ example (a b : ℤ) (h : a + b = 4) : a + b = 0 := by angreal only [h]
 /-- error: angreal: no certificate found -/
 #guard_msgs (substring := true) in
 example (x y z : ℚ) (h : x = y) (h₂ : x * y = 0) : x + y*z = 0 := by angreal only [h, h₂]
+
+-- Selecting an irrelevant equation must not silently add the useful one.
+/-- error: angreal: no certificate found -/
+#guard_msgs (substring := true) in
+example (a b : ℚ) (_useful : a = 0) (other : b = 0) : a = 0 := by angreal only [other]

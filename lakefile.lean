@@ -8,3 +8,7 @@ require mathlib from git
 
 @[default_target]
 lean_lib Angreal
+
+-- Nondefault target: this deliberately exercises an oracle during `lake build`.
+lean_lib AngrealExamples where
+  roots := #[`Tests.Angreal]
