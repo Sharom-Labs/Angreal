@@ -40,6 +40,14 @@ for line in sys.stdin:
             reply.update(certificate={"cofactors": []})
         elif exponent == 3:
             reply.update(certificate={"cofactors": [[["1", []]]]})
+        elif exponent == 13:
+            # Parsing and printing a long numeral is quadratic and not cancellable.
+            reply.update(certificate={"cofactors": [[["7" * 5000, [[0, 12]]]]]})
+        elif exponent == 14:
+            # Lean's JSON parser would expand this unknown field to 100000 digits.
+            reply.update(certificate={"cofactors": [[["1", [[0, 13]]]]]})
+            print(json.dumps(reply)[:-1] + ',"padding":1e100000}', flush=True)
+            continue
         elif exponent == 11:
             # A valid JSON prefix is not a complete response frame.
             sys.stdout.write(json.dumps(reply))

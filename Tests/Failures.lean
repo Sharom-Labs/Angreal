@@ -46,6 +46,16 @@ example (x : ℚ) (h : x = 0) : x ^ 9 = 0 := by angreal only [h]
 #guard_msgs (substring := true) in
 example (x : ℚ) (h : x = 0) : x ^ 10 = 0 := by angreal only [h]
 
+/-- error: angreal: rational coefficient exceeds 4096 characters -/
+#guard_msgs (substring := true) in
+example (x : ℚ) (h : x = 0) : x ^ 13 = 0 := by angreal only [h]
+
+/-- error: angreal: malformed JSON from oracle: JSON number exponents are not supported -/
+#guard_msgs (substring := true) in
+example (x : ℚ) (h : x = 0) : x ^ 14 = 0 := by angreal only [h]
+
+example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by angreal only [h]
+
 /-- incomplete frame -/
 #guard_msgs (substring := true) in
 example (x : ℚ) (h : x = 0) : x ^ 11 = 0 := by angreal only [h]

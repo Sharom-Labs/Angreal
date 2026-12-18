@@ -63,15 +63,13 @@ private def configuration : CoreM Launch := do
     return ⟨name, "/usr/local/bin/sage", #["-python", script.toString], project⟩
   throwError "angreal: set angreal.oracleCommand to the executable for '{name}'"
 
-private def readFrame (handle : IO.FS.Handle) : IO String := do
+private def readFrame (handle : IO.FS.Handle) : IO ByteArray := do
   let mut buffer := ByteArray.empty
   for _ in [:maxFrame] do
     let byte ← handle.read 1
     if byte.isEmpty then
       throw <| IO.userError "oracle closed stdout (crashed or sent an incomplete frame)"
-    if byte[0]! == 10 then
-      let some line := String.fromUTF8? buffer | throw <| IO.userError "oracle sent invalid UTF-8"
-      return line
+    if byte[0]! == 10 then return buffer
     buffer := buffer.push byte[0]!
   throw <| IO.userError "oracle response exceeds 1 MiB"
 
@@ -103,10 +101,10 @@ private def exchange (child : Child) (message : Json) : CoreM Json := do
     Core.checkInterrupted
     if ← IO.hasFinished task then
       match task.get with
-      | .ok line =>
-        match Json.parse line with
+      | .ok frame =>
+        match parseFrame frame with
         | .ok message => return message
-        | .error _ => throwError "angreal: malformed JSON from oracle"
+        | .error error => throwError "angreal: malformed JSON from oracle: {error}"
       | .error error => throwError "angreal: oracle transport failed: {error}"
     if (← IO.monoMsNow) - start >= timeout then
       throwError "angreal: oracle timed out after {timeout} ms"
@@ -152,8 +150,7 @@ private def readCache (path : System.FilePath) (key : Json) : IO (Option Json) :
     let handle ← IO.FS.Handle.mk path .read
     let bytes ← handle.read (USize.ofNat (maxFrame * 2 + 1))
     if bytes.size > maxFrame * 2 then return none
-    let some text := String.fromUTF8? bytes | return none
-    let .ok entry := Json.parse text | return none
+    let .ok entry := parseFrame bytes | return none
     let .ok storedKey := field entry "key" | return none
     unless storedKey.compress == key.compress do return none
     return (field entry "certificate").toOption

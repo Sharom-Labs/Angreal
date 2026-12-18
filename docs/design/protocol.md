@@ -51,8 +51,10 @@ indices and positive integral exponents; `[]` denotes the constant monomial.
 Order terms by ascending lexicographic order of their **sparse** `powers`
 arrays (compare index, then exponent, shorter prefix first). Combine duplicate
 monomials and omit zero coefficients. The zero polynomial is `[]`. Counts,
-indices and exponents are JSON integers in `[0, 2^53 - 1]`; implementations may
-impose smaller bounds. Coefficients need not fit any machine integer.
+indices and exponents are JSON integers in `[0, 2^53 - 1]`, written in plain
+decimal with no fraction or exponent; implementations may impose smaller bounds.
+Coefficients need not fit any machine integer, but receivers may bound their
+length (the v0 Lean client and Sage oracle accept at most 4096 characters).
 
 The successful response has `type: "response"`, the echoed `kind`,
 `status: "ok"`, and `certificate: {"cofactors": [...]}`. Supply one polynomial

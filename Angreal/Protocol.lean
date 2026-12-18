@@ -10,6 +10,40 @@ open Lean
 def protocol := "angreal/0"
 def idealMembership := "ideal_membership"
 def maxFrame := 1024 * 1024
+/-- Longest JSON number token accepted; `2^53 - 1` has 16 digits. -/
+def maxNumeral := 20
+/-- Longest rational coefficient string accepted (the Sage oracle's input bound). -/
+def maxCoefficient := 4096
+
+/-- Lean's JSON parser expands `1e100000` into a 100000-digit integer, and both it
+and `String.toInt?` read long digit runs in quadratic time. That work runs after
+the oracle deadline and cannot be cancelled. Protocol numbers are small integers,
+so refuse exponents and long numerals before parsing. -/
+def checkNumbers (bytes : ByteArray) : Except String Unit := do
+  let mut inString := false
+  let mut escaped := false
+  let mut run := 0
+  for byte in bytes do
+    if inString then
+      if escaped then escaped := false
+      else if byte == 92 then escaped := true
+      else if byte == 34 then inString := false
+    else if byte == 34 then
+      inString := true
+      run := 0
+    else if (48 ≤ byte && byte ≤ 57) || byte == 45 || byte == 46 then
+      run := run + 1
+      if run > maxNumeral then throw s!"JSON number exceeds {maxNumeral} characters"
+    else if (byte == 101 || byte == 69) && run > 0 then
+      throw "JSON number exponents are not supported"
+    else
+      run := 0
+
+/-- Parse one frame or cache entry after bounding the cost of its numbers. -/
+def parseFrame (bytes : ByteArray) : Except String Json := do
+  checkNumbers bytes
+  let some text := String.fromUTF8? bytes | throw "invalid UTF-8"
+  Json.parse text
 
 def envelope (type id : String) (fields : List (String × Json) := []) : Json :=
   Json.mkObj ([("protocol", toJson protocol), ("type", toJson type), ("id", toJson id)] ++ fields)
@@ -82,6 +116,8 @@ def inputJson (variables : Nat) (hypotheses : Array Polynomial) (goal : Polynomi
 
 private def parseRational (value : Json) : Except String Rat := do
   let raw ← value.getStr?
+  unless raw.utf8ByteSize ≤ maxCoefficient do
+    throw s!"rational coefficient exceeds {maxCoefficient} characters"
   let (num, den) ← match raw.splitOn "/" with
     | [n] => pure (n, "1")
     | [n, d] => pure (n, d)
