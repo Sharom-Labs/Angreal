@@ -50,3 +50,26 @@ set_option angreal.oracle "unconfigured" in
 example (x : ℚ) : x = 0 → x ^ 2 = 0 := by
   intro
   (expose_names; linear_combination (x) * h)
+
+-- Renamed anonymous instance binders are not printed, so they need no `expose_names`.
+/--
+info: Try this:
+  [apply] linear_combination (x + y) * h
+-/
+#guard_msgs in
+example {R : Type} [CommRing R] (x y : R) (h : x = y) : x ^ 2 = y ^ 2 := by
+  angreal only [h]
+
+-- A renamed hypothesis inside a selected proof term still needs it.
+/--
+info: Try this:
+  [apply] (expose_names; linear_combination (y + x) * Eq.symm h)
+-/
+#guard_msgs in
+example (x y : ℚ) : x = y → y ^ 2 = x ^ 2 := by
+  intro
+  angreal only [‹x = y›.symm]
+
+set_option angreal.oracle "unconfigured" in
+example {R : Type} [CommRing R] (x y : R) (h : x = y) : x ^ 2 = y ^ 2 := by
+  linear_combination (x + y) * h

@@ -136,10 +136,12 @@ elab_rules : tactic
       | .error error => throwError "angreal: invalid certificate: {error}"
     let original ← getLCtx
     let namedGoal ← goal.exposeNames
-    let mut needsExposedNames := false
+    -- Only names the certificate prints need `expose_names`; anonymous instance
+    -- binders such as `[CommRing R]` are renamed too, but never printed.
+    let mut renamed : Array Name := #[]
     for declaration in (← namedGoal.getDecl).lctx do
       if (original.get! declaration.fvarId).userName != declaration.userName then
-        needsExposedNames := true
+        renamed := renamed.push declaration.userName
     replaceMainGoal [namedGoal]
     withMainContext do
       let atomTerms ← atoms.mapM fun atom => return ⟨← PrettyPrinter.delab atom⟩
@@ -153,6 +155,8 @@ elab_rules : tactic
       catch error =>
         throwError "angreal: Lean rejected the oracle certificate\n{error.toMessageData}"
       cacheAccepted candidate
+      let needsExposedNames := (certificate.raw.find? fun node =>
+        node.isIdent && renamed.any (·.isPrefixOf node.getId)).isSome
       let suggestion ← if needsExposedNames then `(tactic| (expose_names; $certificate))
         else pure certificate
       Lean.Meta.Tactic.TryThis.addSuggestion token suggestion (origSpan? := (← getRef))
