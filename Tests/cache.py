@@ -12,6 +12,11 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as temporary:
     project = Path(temporary)
     log = project / "requests"
     fixture = ROOT / "Tests/fake_oracle.py"
+    # Its own Lake project, elaborated from another working directory: the cache
+    # belongs to the project that owns the file.
+    (project / "lakefile.toml").write_text('name = "cache_test"\n')
+    elsewhere = project / "elsewhere"
+    elsewhere.mkdir()
     code = project / "Cache.lean"
     code.write_text(f"""module
 import Angreal
@@ -24,7 +29,7 @@ example (x : ℚ) (h : x = 0) : x ^ 12 = 0 := by angreal only [h]
 
     def run(version, command=fixture):
         result = subprocess.run(
-            ["lean", f"-Dangreal.oracleCommand={command}", code.name], cwd=project,
+            ["lean", f"-Dangreal.oracleCommand={command}", str(code)], cwd=elsewhere,
             env={**os.environ, "ANGREAL_FIXTURE_LOG": str(log), "ANGREAL_FIXTURE_VERSION": version},
             capture_output=True, text=True, timeout=90,
         )
@@ -44,6 +49,7 @@ example (x : ℚ) (h : x = 0) : x ^ 12 = 0 := by angreal only [h]
     assert requests() == first, requests()
     cache = list((project / ".lake/angreal").glob("*.json"))
     assert len(cache) == 2, cache
+    assert not (elsewhere / ".lake").exists()
     assert all(json.loads(path.read_text())["version"] == "first" for path in cache), cache
     # Syntactically valid, but not a certificate. Lean rejects the replay, drops
     # the entry, and asks the oracle once per key.
@@ -81,3 +87,20 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as temporary:
         raise AssertionError("the cancelled oracle was not terminated")
 
 print("Cancellation check passed (active request interrupted, hung child killed, session restarted).")
+
+if Path("/usr/local/bin/sage").exists():
+    with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as temporary:
+        # The bundled Sage oracle is found from the Angreal package, not from the
+        # working directory or the project.
+        project = Path(temporary)
+        (project / "lakefile.toml").write_text('name = "sage_test"\n')
+        code = project / "Sage.lean"
+        code.write_text("""module
+import Angreal
+import Mathlib.Algebra.Field.Rat
+set_option angreal.cache false
+example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by angreal only [h]
+""")
+        result = subprocess.run(["lean", str(code)], cwd=project, capture_output=True, text=True, timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+    print("Bundled Sage oracle found from the package.")

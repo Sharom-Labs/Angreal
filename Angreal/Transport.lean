@@ -3,6 +3,7 @@ module
 public meta import Angreal.Protocol
 public meta import Lean.CoreM
 public meta import Std.Sync.Mutex
+public meta import Lean.Util.Path
 
 public meta section
 
@@ -49,20 +50,49 @@ private structure Session where
 
 private initialize activeSession : Std.Mutex (Option Session) ← Std.Mutex.new none
 
-private def configuration : CoreM Launch := do
+/-- The Lake workspace that owns the file being elaborated: the nearest directory
+with a lakefile, or the workspace above it when that directory is a dependency
+under `.lake/packages`. Falls back to the working directory. -/
+private def projectRoot : CoreM System.FilePath := do
+  let workingDirectory ← IO.currentDir
+  let file : System.FilePath := ⟨← getFileName⟩
+  let file := if file.isAbsolute then file else workingDirectory / file
+  let mut directory := file.parent
+  for _ in [:file.components.length] do
+    let some current := directory | break
+    if (← (current / "lakefile.lean").pathExists) || (← (current / "lakefile.toml").pathExists) then
+      let parts := current.components
+      for i in [:parts.length] do
+        if parts[i]! == ".lake" && parts[i + 1]? == some "packages" then
+          return System.mkFilePath (parts.take i)
+      return current
+    if current.parent == some current then break
+    directory := current.parent
+  return workingDirectory
+
+/-- The Sage oracle shipped with this package, found from where Lean loaded
+`Angreal.Transport`: `<package>/.lake/build/lib/lean/Angreal/Transport.olean`. -/
+private def bundledSageScript : CoreM System.FilePath := do
+  let olean ← try findOLean `Angreal.Transport
+    catch error => throwError "angreal: cannot locate the Angreal package: {error.toMessageData}"
+  let mut package := olean
+  for _ in [:6] do
+    package := package.parent.getD package
+  let script := package / "oracles" / "sage" / "oracle.py"
+  unless ← script.pathExists do throwError "angreal: bundled Sage oracle not found at {script}"
+  return script
+
+private def configuration (project : System.FilePath) : CoreM Launch := do
   let options ← getOptions
   unless (angreal.httpUrl.get options).isEmpty do
     unless angreal.allowInternet.get options do
       throwError "angreal: HTTP is disabled; set angreal.allowInternet true to opt in"
     throwError "angreal: HTTP transport is not implemented in v0; configure a local oracle"
   let name := angreal.oracle.get options
-  let project ← IO.currentDir
   let command := angreal.oracleCommand.get options
   if !command.isEmpty then return ⟨name, command, #[], project⟩
   if name == "sage" then
-    let bundled := project / "oracles/sage/oracle.py"
-    let script ← if ← bundled.pathExists then pure bundled
-      else pure (project / ".lake/packages/angreal/oracles/sage/oracle.py")
+    let script ← bundledSageScript
     return ⟨name, "/usr/local/bin/sage", #["-python", script.toString], project⟩
   throwError "angreal: set angreal.oracleCommand to the executable for '{name}'"
 
@@ -190,13 +220,14 @@ def requestCertificate (input : Json) (variables hypotheses : Nat) (readCached :
   let options ← getOptions
   let useCache := angreal.cache.get options
   let key := cacheKey (angreal.oracle.get options) input
-  let path := (← IO.currentDir) / ".lake" / "angreal" / s!"{hash key.compress}.json"
+  let project ← projectRoot
+  let path := project / ".lake" / "angreal" / s!"{hash key.compress}.json"
   -- Consult the cache before starting anything, so a fully cached file needs no oracle.
   if useCache && readCached then
     if let some value ← readCache path key then
       if (parseCertificate variables hypotheses value).isOk then
         return ⟨value, path, key, "", false, true⟩
-  let launch ← configuration
+  let launch ← configuration project
   repeat
     Core.checkInterrupted
     let result ← activeSession.tryAtomically (m := CoreM) do

@@ -53,7 +53,8 @@ Lean reuses the child across calls until it fails, the configuration changes,
 or the session ends. `angreal.handshakeTimeoutMs` bounds starting the oracle
 and its handshake (30 seconds by default); `angreal.timeoutMs` bounds each
 request (10 seconds). Successful certificates are cached under `.lake/angreal`
-in the project working directory, keyed by canonical request and oracle name.
+in the Lake workspace that owns the file (also the oracle's working directory),
+keyed by canonical request and oracle name.
 The cache is read before any oracle starts, so a fully cached file needs no
 oracle. Cache hits are checked again; a hit that Lean rejects is dropped and
 requested from the oracle once. Disable caching with
