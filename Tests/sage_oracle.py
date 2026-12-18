@@ -1,16 +1,20 @@
-"""The bundled Sage oracle must stop when its client goes away mid-request."""
+"""Exercise the bundled Sage oracle as a client, including OS-level limits."""
 
 import json
 import os
 from pathlib import Path
 import random
+import shutil
 import select
 import signal
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-SAGE = "/usr/local/bin/sage"
+SAGE = shutil.which("sage")
+assert SAGE is not None, "install SageMath and put sage on PATH"
+SCRIPT = ROOT / "oracles/sage/oracle.py"
 VARIABLES = 6
 
 
@@ -54,34 +58,143 @@ goal = {}
 for k, g in enumerate(generators):
     goal = add(goal, multiply(g, {variable_power(k, 2): 1}))
 
-oracle = subprocess.Popen(
-    [SAGE, "-python", str(ROOT / "oracles/sage/oracle.py")],
-    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    start_new_session=True,
-)
-try:
-    oracle.stdin.write(b'{"protocol":"angreal/0","type":"hello","id":"0"}\n')
+HELLO = {"protocol": "angreal/0", "type": "hello", "id": "0"}
+REQUEST = {"protocol": "angreal/0", "type": "request", "id": "1", "kind": "ideal_membership"}
+HARD = {**REQUEST, "input": {"variables": VARIABLES,
+                            "hypotheses": [encode(g) for g in generators], "goal": encode(goal)}}
+X = [["1", [[0, 1]]]]
+EASY = {**REQUEST, "id": "easy", "input": {"variables": 1, "hypotheses": [X], "goal": X}}
+
+
+def start(**environment):
+    # Keep the resource-limit cases independent of local configuration.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ANGREAL_SAGE_")}
+    return subprocess.Popen(
+        [SAGE, "-python", str(SCRIPT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, start_new_session=True, env={**env, **environment},
+    )
+
+
+def send(oracle, message):
+    oracle.stdin.write(json.dumps(message, ensure_ascii=False).encode() + b"\n")
     oracle.stdin.flush()
-    assert json.loads(oracle.stdout.readline())["type"] == "hello_result"
-    request = {"protocol": "angreal/0", "type": "request", "id": "1", "kind": "ideal_membership",
-               "input": {"variables": VARIABLES, "hypotheses": [encode(g) for g in generators],
-                         "goal": encode(goal)}}
-    oracle.stdin.write(json.dumps(request).encode() + b"\n")
-    oracle.stdin.flush()
-    time.sleep(3)
-    assert oracle.poll() is None and not select.select([oracle.stdout], [], [], 0)[0], \
-        "the request finished too quickly to test cancellation"
-    # The client goes away: its end of the oracle's stdin closes.
-    oracle.stdin.close()
-    deadline = time.monotonic() + 10
-    while oracle.poll() is None and time.monotonic() < deadline:
-        time.sleep(0.1)
-    assert oracle.poll() is not None, "the oracle kept computing after its client went away"
-finally:
+
+
+def receive(oracle):
+    assert select.select([oracle.stdout], [], [], 25)[0], "Sage oracle did not reply"
+    return json.loads(oracle.stdout.readline())
+
+
+def hello(oracle):
+    send(oracle, HELLO)
+    assert receive(oracle)["oracle"]["name"] == "sage"
+
+
+def limit(oracle, message, reason):
+    send(oracle, message)
+    answer = receive(oracle)
+    assert answer["id"] == message["id"] and answer["kind"] == message["kind"], answer
+    assert answer["status"] == "error" and answer["error"]["code"] == "resource_limit", answer
+    assert reason in answer["error"]["message"], answer
+
+
+def stop(oracle):
     try:
         os.killpg(oracle.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    oracle.wait()
+    oracle.wait(timeout=10)
 
-print("Sage oracle check passed (stops computing when stdin closes).")
+
+oracle = start()
+try:
+    hello(oracle)
+    send(oracle, HARD)
+    time.sleep(3)
+    assert oracle.poll() is None and not select.select([oracle.stdout], [], [], 0)[0], \
+        "the request finished too quickly to test cancellation"
+    oracle.stdin.close()
+    assert oracle.wait(timeout=5) == 0
+    # The worker is reaped before the session exits, not left running with the parent gone.
+    try:
+        os.killpg(oracle.pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError("the Sage process group survived client EOF")
+finally:
+    stop(oracle)
+
+for env, reason in [(dict(ANGREAL_SAGE_CPU_SECONDS="3"), "CPU deadline"),
+                    (dict(ANGREAL_SAGE_WALL_SECONDS="5"), "wall deadline")]:
+    oracle = start(**env)
+    try:
+        hello(oracle)
+        limit(oracle, HARD, reason)
+        # In particular, a request after a CPU-limit error gets a fresh CPU allowance.
+        for index in range(3):
+            request = {**EASY, "id": f"easy-{index}"}
+            send(oracle, request)
+            answer = receive(oracle)
+            assert answer["id"] == request["id"] and answer["status"] == "ok", answer
+    finally:
+        stop(oracle)
+
+oracle = start(ANGREAL_SAGE_MEMORY_MIB="8")
+try:
+    hello(oracle)
+    limit(oracle, EASY, "RSS exceeded")
+    limit(oracle, {**EASY, "id": "still-responsive"}, "RSS exceeded")
+finally:
+    stop(oracle)
+
+oracle = start(ANGREAL_SAGE_CPU_SECONDS="not-a-limit")
+try:
+    send(oracle, HELLO)
+    answer = receive(oracle)
+    assert answer["type"] == "hello_result" and answer["id"] == "0", answer
+    assert "ANGREAL_SAGE_CPU_SECONDS must be a positive integer" in answer["error"]["message"]
+    assert oracle.wait(timeout=5) == 0
+finally:
+    stop(oracle)
+
+# Use escaped-output expansion to force an echo larger than one frame even
+# though the input frame fits. Malformed JSON and oversized echoes are clean EOF.
+for malformed in [b"[" * 300_000 + b"]" * 300_000 + b"\n",
+                  *(b'{"protocol":"angreal/0","type":"hello","id":"0","extra":' +
+                    constant + b'}\n' for constant in (b"NaN", b"Infinity", b"-Infinity")),
+                  json.dumps({**HELLO, "id": "é" * 265_000}, ensure_ascii=False).encode() + b"\n"]:
+    oracle = start()
+    try:
+        stdout, stderr = oracle.communicate(malformed, timeout=10)
+        assert oracle.returncode == 0 and not stdout and not stderr, (oracle.returncode, stderr)
+    finally:
+        stop(oracle)
+
+oracle = start()
+try:
+    hello(oracle)
+    # Both input coefficients fit individually and are coprime, but their
+    # ratio cannot fit in a v0 certificate coefficient string.
+    goal = [["1" + "0" * 3000, [[0, 1]]]]
+    generator = [["1" + "0" * 2999 + "1", [[0, 1]]]]
+    limit(oracle, {**REQUEST, "input": {"variables": 1, "hypotheses": [generator], "goal": goal}},
+          "coefficient exceeds 4096")
+    send(oracle, EASY)
+    assert receive(oracle)["status"] == "ok"
+finally:
+    stop(oracle)
+
+# Write like a native library (fd 1, not sys.stdout) while a protocol stream
+# is open. The diagnostic must not become part of the JSON stream.
+probe = f"""
+import os, runpy
+namespace = runpy.run_path({str(SCRIPT)!r})
+with namespace['protocol_output']() as output:
+    os.write(1, b'native warning\\n')
+    namespace['reply'](output, 'hello_result', '0')
+"""
+result = subprocess.run([sys.executable, "-c", probe], capture_output=True, timeout=10, check=True)
+assert json.loads(result.stdout)["type"] == "hello_result" and result.stderr == b"native warning\n"
+
+print("Sage oracle checks passed (request limits, EOF, JSON, output bounds, descriptor isolation).")

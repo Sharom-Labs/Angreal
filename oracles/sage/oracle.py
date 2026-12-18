@@ -1,70 +1,77 @@
 """Angreal v0 local oracle. Run with `sage -python oracle.py`."""
 
 import json
+import math
 import os
 import resource
 import select
 import signal
+import subprocess
 import sys
-
-
-def watch_client():
-    """Kill this oracle when its client closes stdin, even mid-computation.
-
-    Lean starts the oracle in its own session, so a client that dies during a
-    request (an editor killing its worker, Ctrl-C on `lake build`) would leave
-    Sage computing. Singular holds the GIL, so a thread cannot watch; a process
-    forked before Sage is imported polls stdin for hang-up instead.
-    """
-    oracle = os.getpid()
-    if os.fork() != 0:
-        return
-    # Hold no pipe the client reads, so the client still sees EOF if we crash.
-    devnull = os.open(os.devnull, os.O_RDWR)
-    os.dup2(devnull, 1)
-    os.dup2(devnull, 2)
-    poller = select.poll()
-    poller.register(0, select.POLLHUP)
-    while os.getppid() == oracle:
-        if poller.poll(250):
-            try:
-                os.kill(oracle, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            break
-    os._exit(0)
-
-
-def limit_cpu():
-    """Backstop: bound the cumulative CPU seconds of the whole session."""
-    seconds = int(os.environ.get("ANGREAL_SAGE_CPU_SECONDS", "3600"))
-    _, hard = resource.getrlimit(resource.RLIMIT_CPU)
-    if hard != resource.RLIM_INFINITY:
-        seconds = min(seconds, hard)
-    resource.setrlimit(resource.RLIMIT_CPU, (seconds, hard))
-
-
-watch_client()
-limit_cpu()
-
-from sage.all import PolynomialRing, QQ  # noqa: E402
-from sage.version import version  # noqa: E402
+import tempfile
+import time
 
 PROTOCOL = "angreal/0"
 KIND = "ideal_membership"
 FRAME_LIMIT = 1024 * 1024
+COEFFICIENT_LIMIT = 4096
 
 
-def reply(message_type, identifier, **fields):
-    encoded = json.dumps(
-        {"protocol": PROTOCOL, "type": message_type, "id": identifier, **fields},
-        ensure_ascii=True,
-        separators=(",", ":"),
-    ).encode("ascii")
-    if len(encoded) + 1 > FRAME_LIMIT:
-        raise OverflowError("response exceeds 1 MiB")
-    sys.stdout.buffer.write(encoded + b"\n")
-    sys.stdout.buffer.flush()
+def limits():
+    def positive(name, default, parse):
+        try:
+            value = parse(os.environ.get(name, default))
+            if not math.isfinite(value) or not 0 < value <= 2**31 - 1:
+                raise ValueError
+        except (ValueError, OverflowError):
+            unit = "a positive integer" if parse is int else "a positive number"
+            raise ValueError(f"{name} must be {unit} (at most {2**31 - 1})") from None
+        return value
+
+    return (
+        positive("ANGREAL_SAGE_CPU_SECONDS", "7", int),
+        positive("ANGREAL_SAGE_WALL_SECONDS", "8", float),
+        positive("ANGREAL_SAGE_MEMORY_MIB", "512", int) * 1024 * 1024,
+    )
+
+
+def protocol_output():
+    # Preserve the protocol pipe separately and redirect the *descriptor*, so
+    # C-level Singular messages and Python's stdout both go to stderr.
+    output = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)
+    return output
+
+
+def encode_frame(message_type, identifier, **fields):
+    message = {"protocol": PROTOCOL, "type": message_type, "id": identifier, **fields}
+    encoder = json.JSONEncoder(ensure_ascii=True, separators=(",", ":"))
+    encoded = bytearray()
+    for part in encoder.iterencode(message):
+        # ASCII output has one byte per character. Leave room for LF.
+        if len(encoded) + len(part) >= FRAME_LIMIT:
+            raise OverflowError("response exceeds 1 MiB")
+        encoded.extend(part.encode("ascii"))
+    encoded.append(10)
+    return encoded
+
+
+def reply(output, message_type, identifier, **fields):
+    output.write(encode_frame(message_type, identifier, **fields))
+    output.flush()
+
+
+def reject_constant(text):
+    raise ValueError(f"non-JSON constant: {text}")
+
+
+def parse_frame(frame):
+    return json.loads(frame.decode("utf-8"), parse_constant=reject_constant)
+
+
+def safe_correlation(identifier, kind=""):
+    # Reserve space for errors with escaped Unicode, not just the echo.
+    return len(json.dumps([identifier, kind], ensure_ascii=True)) <= FRAME_LIMIT - 8192
 
 
 def integer(value, limit):
@@ -73,7 +80,7 @@ def integer(value, limit):
     return value
 
 
-def polynomial(raw, ring, variables):
+def polynomial(raw, ring, variables, rationals):
     if not isinstance(raw, list):
         raise ValueError("expected a polynomial array")
     entries = {}
@@ -82,9 +89,9 @@ def polynomial(raw, ring, variables):
         if not isinstance(term, list) or len(term) != 2:
             raise ValueError("expected [coefficient, powers]")
         coefficient, powers = term
-        if not isinstance(coefficient, str) or len(coefficient) > 4096:
+        if not isinstance(coefficient, str) or len(coefficient) > COEFFICIENT_LIMIT:
             raise ValueError("expected a bounded rational string")
-        value = QQ(coefficient)
+        value = rationals(coefficient)
         if not value or str(value) != coefficient:
             raise ValueError("expected a nonzero canonical rational")
         if not isinstance(powers, list):
@@ -113,11 +120,16 @@ def encode(polynomial):
     for dense, coefficient in polynomial.dict().items():
         sparse = [(index, int(exponent)) for index, exponent in enumerate(dense) if exponent]
         if coefficient:
-            terms.append([str(coefficient), sparse])
+            text = str(coefficient)
+            if len(text) > COEFFICIENT_LIMIT:
+                raise OverflowError(f"coefficient exceeds {COEFFICIENT_LIMIT} characters")
+            terms.append([text, sparse])
     return sorted(terms, key=lambda term: term[1])
 
 
 def membership(payload):
+    from sage.all import PolynomialRing, QQ
+
     if not isinstance(payload, dict):
         raise ValueError("expected an input object")
     count = integer(payload.get("variables"), 128)
@@ -127,8 +139,8 @@ def membership(payload):
     # Always use the multivariate interface, even for scalar and univariate
     # problems, so `.dict()` and `.lift()` have a single representation.
     ring = PolynomialRing(QQ, max(1, count), "x", implementation="singular")
-    generators = [polynomial(raw, ring, count) for raw in hypotheses]
-    goal = polynomial(payload.get("goal"), ring, count)
+    generators = [polynomial(raw, ring, count, QQ) for raw in hypotheses]
+    goal = polynomial(payload.get("goal"), ring, count, QQ)
     if not goal:
         return [[] for _ in generators]
     if not generators:
@@ -145,18 +157,97 @@ def membership(payload):
     return [encode(polynomial) for polynomial in cofactors]
 
 
-def error(identifier, kind, code, message):
-    reply("response", identifier, kind=kind, status="error", error={"code": code, "message": message[:512]})
+def error(output, identifier, kind, code, message):
+    reply(output, "response", identifier, kind=kind, status="error",
+          error={"code": code, "message": message[:512]})
 
 
-def main():
+def worker(output, seconds):
+    # A worker lives for exactly one request. The hard limit is inherited;
+    # the soft limit is set before importing Sage or evaluating the request.
+    _, hard = resource.getrlimit(resource.RLIMIT_CPU)
+    if hard != resource.RLIM_INFINITY:
+        seconds = min(seconds, hard)
+    resource.setrlimit(resource.RLIMIT_CPU, (seconds, hard))
+    request = parse_frame(sys.stdin.buffer.read(FRAME_LIMIT))
+    identifier, kind = request["id"], request["kind"]
+    try:
+        cofactors = membership(request.get("input"))
+        if cofactors is None:
+            reply(output, "response", identifier, kind=kind, status="not_found")
+        else:
+            reply(output, "response", identifier, kind=kind, status="ok",
+                  certificate={"cofactors": cofactors})
+    except (ValueError, TypeError, ZeroDivisionError) as failure:
+        error(output, identifier, kind, "invalid_input", str(failure))
+    except (MemoryError, OverflowError) as failure:
+        error(output, identifier, kind, "resource_limit", str(failure) or "worker ran out of memory")
+    except Exception as failure:
+        error(output, identifier, kind, "internal", str(failure))
+
+
+def supervise(output, frame, identifier, kind, caps):
+    """Return False when the client has closed stdin. Always reap the worker."""
+    import psutil
+
+    cpu, wall, memory = caps
+    with tempfile.TemporaryFile() as request, tempfile.TemporaryFile() as response:
+        request.write(frame)
+        request.seek(0)
+        started = time.monotonic()
+        child = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--worker", str(cpu)],
+            stdin=request, stdout=response,
+        )
+        try:
+            poller = select.poll()
+            poller.register(sys.stdin.fileno(), select.POLLHUP | select.POLLERR)
+            monitor = psutil.Process(child.pid)
+            while True:
+                if poller.poll(0):
+                    return False
+                status = child.poll()
+                if status is not None:
+                    break
+                if time.monotonic() - started >= wall:
+                    error(output, identifier, kind, "resource_limit", f"wall deadline exceeded ({wall:g} s)")
+                    return True
+                try:
+                    rss = monitor.memory_info().rss
+                except psutil.NoSuchProcess:
+                    # The worker exited after poll(); collect it on the next pass.
+                    continue
+                if rss > memory:
+                    error(output, identifier, kind, "resource_limit", f"worker RSS exceeded {memory // 1024**2} MiB")
+                    return True
+                if poller.poll(20):
+                    return False
+            if status == -signal.SIGXCPU:
+                error(output, identifier, kind, "resource_limit", f"CPU deadline exceeded ({cpu} s)")
+            elif status:
+                error(output, identifier, kind, "internal", f"Sage worker exited with status {status}")
+            else:
+                response.seek(0)
+                result = response.read(FRAME_LIMIT + 1)
+                if len(result) > FRAME_LIMIT or not result.endswith(b"\n"):
+                    error(output, identifier, kind, "internal", "Sage worker did not return a bounded frame")
+                else:
+                    output.write(result)
+                    output.flush()
+            return True
+        finally:
+            child.kill()
+            child.wait()
+
+
+def main(output):
     greeted = False
     while frame := sys.stdin.buffer.readline(FRAME_LIMIT + 1):
         if len(frame) > FRAME_LIMIT or not frame.endswith(b"\n"):
             return
         try:
-            request = json.loads(frame.decode("utf-8"))
-        except (UnicodeError, ValueError):
+            request = parse_frame(frame)
+        except (UnicodeError, ValueError, RecursionError):
             return
         if not isinstance(request, dict) or request.get("protocol") != PROTOCOL:
             return
@@ -164,30 +255,39 @@ def main():
         if not isinstance(identifier, str):
             return
         if not greeted and request.get("type") == "hello":
-            reply("hello_result", identifier, oracle={
-                "name": "sage", "version": f"1+sage-{version}", "capabilities": [KIND],
+            if not safe_correlation(identifier):
+                return
+            try:
+                caps = limits()
+                import psutil  # Verify the RSS monitor is available before accepting.
+                from sage.version import version
+            except (ImportError, ValueError) as failure:
+                reply(output, "hello_result", identifier, error={
+                    "code": "internal", "message": str(failure)[:512]})
+                return
+            reply(output, "hello_result", identifier, oracle={
+                "name": "sage", "version": f"2+sage-{version}", "capabilities": [KIND],
             })
             greeted = True
             continue
         if not greeted or request.get("type") != "request" or not isinstance(request.get("kind"), str):
             return
         kind = request["kind"]
+        if not safe_correlation(identifier, kind):
+            return
         if kind != KIND:
-            error(identifier, kind, "unsupported", "unknown certificate kind")
+            error(output, identifier, kind, "unsupported", "unknown certificate kind")
             continue
-        try:
-            cofactors = membership(request.get("input"))
-            if cofactors is None:
-                reply("response", identifier, kind=kind, status="not_found")
-            else:
-                reply("response", identifier, kind=kind, status="ok", certificate={"cofactors": cofactors})
-        except (ValueError, TypeError, ZeroDivisionError) as failure:
-            error(identifier, kind, "invalid_input", str(failure))
-        except OverflowError as failure:
-            error(identifier, kind, "resource_limit", str(failure))
-        except Exception as failure:
-            error(identifier, kind, "internal", str(failure))
+        if not supervise(output, frame, identifier, kind, caps):
+            return
 
 
 if __name__ == "__main__":
-    main()
+    with protocol_output() as output:
+        try:
+            if sys.argv[1:2] == ["--worker"]:
+                worker(output, int(sys.argv[2]))
+            else:
+                main(output)
+        except BrokenPipeError:
+            pass  # The client went away while the response was in flight.
