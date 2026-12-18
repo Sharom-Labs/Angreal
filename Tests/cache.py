@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -142,7 +143,7 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as temporary:
 
 print("Cancellation check passed (active request interrupted, hung child killed, session restarted).")
 
-if Path("/usr/local/bin/sage").exists():
+if shutil.which("sage"):
     with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as temporary:
         # The bundled Sage oracle is found from the Angreal package, not from the
         # working directory or the project.

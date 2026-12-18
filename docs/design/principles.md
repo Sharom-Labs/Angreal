@@ -16,7 +16,8 @@
   the user enables it for that oracle. Sending a goal to a server discloses it.
 - **Proofs don't need the oracle.** Like `polyrith`'s "Try this", a tactic
   writes the certificate into the source, so a finished file builds with no
-  oracle installed and no network. Calls are cached by goal and oracle version.
+  oracle installed and no network. Checked certificates are cached by canonical goal and oracle name, so a hit does
+  not need to contact the oracle for its version.
 - **Versioned protocol from the first byte.**
 - **Second backend early.** The protocol is proved general by a second backend
   (a local Sage install is the natural one) before Angreal is offered to anyone.
