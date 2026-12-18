@@ -60,6 +60,14 @@ example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by angreal only [h]
 #guard_msgs (substring := true) in
 example (x : ℚ) (h : x = 0) : x ^ 11 = 0 := by angreal only [h]
 
+-- The handshake name must match the configured oracle; the session then restarts.
+/-- error: angreal: expected oracle 'other', got 'fixture' -/
+#guard_msgs (substring := true) in
+set_option angreal.oracle "other" in
+example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by angreal only [h]
+
+example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by angreal only [h]
+
 /-- error: angreal: HTTP is disabled -/
 #guard_msgs (substring := true) in
 set_option angreal.httpUrl "https://example.invalid/" in
