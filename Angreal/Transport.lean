@@ -218,7 +218,7 @@ private def sweepTemps (directory : System.FilePath) : IO Unit := do
           IO.FS.removeFile entry.path
       catch _ => pure ()
 
-/-- Write only after `linear_combination` accepts the certificate. A cache failure
+/-- Write only after Lean accepts the complete proof. A cache failure
 is not an oracle or proof failure. The full key is checked on every read. -/
 def cacheAccepted (candidate : Candidate) : IO Unit := do
   unless candidate.writeCache do return

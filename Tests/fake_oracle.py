@@ -20,6 +20,11 @@ for line in sys.stdin:
             "capabilities": ["ideal_membership"],
         })
     else:
+        if request["input"]["goal"] == [["1", []]]:
+            reply.update(type="response", kind=request["kind"], status="ok",
+                         certificate={"cofactors": [[["1", []]], []]})
+            print(json.dumps(reply), flush=True)
+            continue
         exponent = request["input"]["goal"][0][1][0][1]
         if os.getenv("ANGREAL_FIXTURE_LOG"):
             with open(os.environ["ANGREAL_FIXTURE_LOG"], "a") as log:

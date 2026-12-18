@@ -90,3 +90,7 @@ set_option pp.proofs false in
 set_option pp.mvars false in
 example (x : ℚ) (h : x = 0) : scaled x (mul_self_nonneg x) * x = 0 := by
   angreal only [h]
+
+-- The second backend serves the same existential goals.
+example (x : ℚ) : x + 1 ∣ x^2 - 1 := by angreal
+example (x : ℚ) : IsCoprime (x^2 + 1) x := by angreal

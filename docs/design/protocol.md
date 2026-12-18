@@ -72,6 +72,23 @@ Lean may reject a rational-field certificate in a ring where its denominators
 cannot be interpreted faithfully. The client does not turn a rational identity
 into a theorem about an arbitrary ring without Lean checking that step.
 
+### Lean goal encodings
+
+The following goals share that certificate kind. Let `H` be the selected
+left-minus-right equations, in order, and `c` their returned cofactors.
+Prepend the indicated generators **without** dropping zeros or duplicates.
+
+| Lean target | `hypotheses` | `goal` | `cofactors` | Residual proved in Lean |
+|---|---|---|---|---|
+| `l = r` | `H` | `l - r` | `c` | `l - r = Σ cᵢ Hᵢ` |
+| `a ∣ b` | `[a] ++ H` | `b` | `[q] ++ c` | `b - a*q = Σ cᵢ Hᵢ` |
+| `IsCoprime a b` | `[a,b] ++ H` | `1` | `[u,v] ++ c` | `1 - (u*a + v*b) = Σ cᵢ Hᵢ` |
+
+These are not three capabilities. The server need not know which cofactors
+are existential witnesses. The client supplies them in the original target
+and proves the remaining equality, reversing the Bézout equality first.
+Neither a normalized gcd nor a complete factorization is implied.
+
 ## Failures, cancellation, and caching
 
 A request that did not find a certificate returns `status: "not_found"` and

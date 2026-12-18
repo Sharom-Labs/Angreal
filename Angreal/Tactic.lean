@@ -2,6 +2,7 @@ module
 
 public meta import Angreal.Transport
 public import Mathlib.Tactic.LinearCombination
+public import Mathlib.RingTheory.Coprime.Basic
 public import Mathlib.Tactic.NormNum.OfScientific
 public meta import Mathlib.Tactic.Ring.Basic
 public meta import Lean.Meta.Tactic.TryThis
@@ -58,7 +59,25 @@ private def collect (carrier : Expr) (selected : Option (Array (TSyntax `term)))
             equations := equations.push ⟨lhs, rhs, declaration.toExpr⟩
   return equations
 
-private def request (lhs rhs : Expr) (equations : Array Equation) :
+/-- The first cofactors supply existential witnesses. The rest justify
+    the residual equality using the selected equations. -/
+private inductive Claim where
+  | equality | divides | coprime
+
+private def Claim.witnesses : Claim → Nat
+  | .equality => 0
+  | .divides => 1
+  | .coprime => 2
+
+private def classify (target : Expr) : MetaM (Claim × Expr × Expr × Expr) := do
+  match_expr target with
+  | Dvd.dvd α _ a b => return (.divides, α, a, b)
+  | IsCoprime α _ a b => return (.coprime, α, a, b)
+  | _ =>
+    if let some (α, a, b) := (← whnf target).eq? then return (.equality, α, a, b)
+    throwError "angreal: expected equality, divisibility or IsCoprime in a commutative ring"
+
+private def request (claim : Claim) (lhs rhs : Expr) (equations : Array Equation) :
     MetaM (Array Expr × Json) := do
   let ⟨u, α, lhs⟩ ← inferTypeQ' lhs
   let rhs : Q($α) := rhs
@@ -66,13 +85,16 @@ private def request (lhs rhs : Expr) (equations : Array Equation) :
   let semiring : Q(CommSemiring $α) ← synthInstanceQ q(CommSemiring $α)
   let cache ← Common.mkCache semiring
   let action : AtomM (Array Expr × Json) := do
-    let goal ← normalize cache q($lhs - $rhs)
+    let (goal, generators) ← match claim with
+      | .equality => pure (← normalize cache q($lhs - $rhs), #[])
+      | .divides => pure (← normalize cache rhs, #[← normalize cache lhs])
+      | .coprime => pure (← normalize cache q((1 : $α)), #[← normalize cache lhs, ← normalize cache rhs])
     let hypotheses ← equations.mapM fun equation => do
       let lhs : Q($α) := equation.left
       let rhs : Q($α) := equation.right
       normalize cache q($lhs - $rhs)
     let atoms := (← getThe AtomM.State).atoms
-    return (atoms, inputJson atoms.size hypotheses goal)
+    return (atoms, inputJson atoms.size (generators ++ hypotheses) goal)
   AtomM.run .reducible action
 
 private def signedInteger (value : Int) : MacroM (TSyntax `term) := do
@@ -119,6 +141,16 @@ private def combination (atoms proofs : Array (TSyntax `term))
   | none => `(tactic| linear_combination)
   | some term => `(tactic| linear_combination $term:term)
 
+private def proofSyntax (claim : Claim) (atoms proofs : Array (TSyntax `term))
+    (cofactors : Array Polynomial) : MacroM (TSyntax `tactic) := do
+  let residual ← combination atoms proofs (cofactors.extract claim.witnesses cofactors.size)
+  let witness (i : Nat) : MacroM (TSyntax `term) := do
+    if let some term ← polynomialSyntax atoms cofactors[i]! then pure term else `(0)
+  match claim with
+  | .equality => pure residual
+  | .divides => `(tactic| (refine ⟨$(← witness 0), ?_⟩; $residual))
+  | .coprime => `(tactic| (refine ⟨$(← witness 0), $(← witness 1), ?_⟩; symm; $residual))
+
 /-- Suggestions are printed under fixed options, whatever the user has set: no
 `⋯` for proofs or large terms, and named metavariables, so that the printed line
 is the one that elaborates. -/
@@ -135,9 +167,9 @@ private def delabForSuggestion (expression : Expr) : MetaM (TSyntax `term) :=
 /-- Replay a certificate on `goal` and return the checked `linear_combination`
 line, wrapped in `expose_names` when it prints a name that only exposure makes
 accessible. Throws if Lean rejects it. -/
-private def replay (goal : MVarId) (atoms : Array Expr) (equations : Array Equation)
+private def replay (claim : Claim) (goal : MVarId) (atoms : Array Expr) (equations : Array Equation)
     (value : Json) : TacticM (TSyntax `tactic) := do
-  let cofactors ← match parseCertificate atoms.size equations.size value with
+  let cofactors ← match parseCertificate atoms.size (claim.witnesses + equations.size) value with
     | .ok value => pure value
     | .error error => throwError "angreal: invalid certificate: {error}"
   let original ← getLCtx
@@ -152,7 +184,7 @@ private def replay (goal : MVarId) (atoms : Array Expr) (equations : Array Equat
   withMainContext do
     let atomTerms ← atoms.mapM fun atom => delabForSuggestion atom
     let proofs ← equations.mapM fun equation => delabForSuggestion equation.proof
-    let certificate ← liftMacroM (combination atomTerms proofs cofactors)
+    let certificate ← liftMacroM (proofSyntax claim atomTerms proofs cofactors)
     try
       -- `linear_combination` elaborates its argument with the ambient
       -- `errToSorry`, which `withoutRecover` does not clear.
@@ -175,25 +207,25 @@ private def replay (goal : MVarId) (atoms : Array Expr) (equations : Array Equat
     if needsExposedNames then `(tactic| (expose_names; $certificate)) else pure certificate
 
 /-- Ask the configured local oracle for an ideal-membership certificate,
-then run and suggest the corresponding `linear_combination` proof. -/
+then check and suggest an equality, divisibility or Bézout proof. -/
 syntax (name := angreal) "angreal" (" only " "[" term,* "]")? : tactic
 
 elab_rules : tactic
   | `(tactic| angreal%$token $[only [$terms,*]]?) => focus <| withMainContext do
     let goal ← getMainGoal
-    let some (carrier, lhs, rhs) := (← whnf (← goal.getType)).eq?
-      | throwError "angreal: the goal must be an equality in a commutative ring"
+    let (claim, carrier, lhs, rhs) ← classify (← instantiateMVars (← goal.getType))
     let equations ← collect carrier (terms.map (·.getElems))
-    let (atoms, input) ← request lhs rhs equations
-    let candidate ← requestCertificate input atoms.size equations.size
+    let (atoms, input) ← request claim lhs rhs equations
+    let count := claim.witnesses + equations.size
+    let candidate ← requestCertificate input atoms.size count
     -- A cached certificate may fail for this carrier but replay elsewhere.
     -- Retry without reading the cache; only a checked fresh result replaces it.
     let (candidate, suggestion) ← try
-        pure (candidate, ← replay goal atoms equations candidate.value)
+        pure (candidate, ← replay claim goal atoms equations candidate.value)
       catch error =>
         unless candidate.cached do throw error
-        let fresh ← requestCertificate input atoms.size equations.size (readCached := false)
-        pure (fresh, ← replay goal atoms equations fresh.value)
+        let fresh ← requestCertificate input atoms.size count (readCached := false)
+        pure (fresh, ← replay claim goal atoms equations fresh.value)
     cacheAccepted candidate
     Lean.Meta.Tactic.TryThis.addSuggestion token suggestion (origSpan? := (← getRef))
 

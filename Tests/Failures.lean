@@ -95,3 +95,12 @@ example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by angreal only [h]
 set_option angreal.httpUrl "https://example.invalid/" in
 set_option angreal.allowInternet true in
 example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by angreal only [h]
+
+-- Well-formed but incorrect existential witnesses must be rejected too.
+/-- error: angreal: Lean rejected the oracle certificate -/
+#guard_msgs (substring := true) in
+example (x : ℚ) : x ∣ x^3 := by angreal
+
+/-- error: angreal: Lean rejected the oracle certificate -/
+#guard_msgs (substring := true) in
+example (x : ℚ) : IsCoprime x x := by angreal

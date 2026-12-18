@@ -103,6 +103,11 @@ set_option angreal.oracle "fixture"
     code.write_text(prefix + rational)
     run("offline", command=project / "missing-oracle")
 
+    # A hit obtained for an equality can supply an existential witness:
+    # same ideal query, but a different proof must be constructed offline.
+    code.write_text(prefix + "example (x : ℚ) : 2*x ∣ x ^ 16 := by angreal\n")
+    run("offline", command=project / "missing-oracle")
+
     # Make publishing fail without making the directory unwritable (this
     # also works for a privileged test runner). The proof doesn't depend on
     # publishing, and the failed rename must not leave a temporary behind.
