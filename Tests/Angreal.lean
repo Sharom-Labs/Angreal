@@ -3,6 +3,9 @@ module
 import Angreal
 import Mathlib.Algebra.Field.Rat
 
+set_option angreal.oracle "sage"
+set_option angreal.cache false
+
 example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by
   angreal
 

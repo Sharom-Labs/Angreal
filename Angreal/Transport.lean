@@ -12,7 +12,7 @@ open Lean
 namespace Angreal
 
 register_option angreal.oracle : String := {
-  defValue := "sage"
+  defValue := "verin"
   descr := "Expected name of the Angreal oracle" }
 register_option angreal.oracleCommand : String := {
   defValue := ""
@@ -93,6 +93,15 @@ private def configuration (project : System.FilePath) : CoreM Launch := do
   let name := angreal.oracle.get options
   let command := angreal.oracleCommand.get options
   if !command.isEmpty then return ⟨name, command, #[], project⟩
+  if name == "verin" then
+    -- A failed exec may surface only as EOF. Resolve before changing cwd.
+    let cwd ← IO.currentDir
+    for dir in System.SearchPath.parse ((← IO.getEnv "PATH").getD "") do
+      if dir.toString.isEmpty then continue
+      let exe := (cwd / dir / "verin-oracle").withExtension System.FilePath.exeExtension
+      if (← exe.pathExists) && !(← exe.isDir) then
+        return ⟨name, exe.toString, #[], project⟩
+    throwError "angreal: verin-oracle not found on PATH; install it or set angreal.oracleCommand to its executable"
   if name == "sage" then
     let script ← bundledSageScript
     return ⟨name, "sage", #["-python", script.toString], project⟩

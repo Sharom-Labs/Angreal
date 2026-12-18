@@ -155,6 +155,13 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as temporary:
 
 print("Cancellation check passed (active request interrupted, hung child killed, session restarted).")
 
+# No Verin or Sage on PATH: report the missing default before spawning.
+lean = shutil.which("lean")
+result = subprocess.run([lean, str(ROOT / "Tests/Verin.lean")], cwd=ROOT,
+                        env={**os.environ, "PATH": ""}, capture_output=True, text=True, timeout=90)
+assert result.returncode != 0 and "verin-oracle not found on PATH" in result.stdout, result
+assert "angreal.oracleCommand" in result.stdout, result
+
 if shutil.which("sage"):
     with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as temporary:
         # The bundled Sage oracle is found from the Angreal package, not from the
@@ -165,6 +172,7 @@ if shutil.which("sage"):
         code.write_text("""module
 import Angreal
 import Mathlib.Algebra.Field.Rat
+set_option angreal.oracle "sage"
 set_option angreal.cache false
 example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by angreal only [h]
 """)
