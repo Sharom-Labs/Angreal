@@ -50,11 +50,14 @@ set_option angreal.oracleCommand "/absolute/path/to/verin-oracle"
 ```
 
 Lean reuses the child across calls until it fails, the configuration changes,
-or the session ends. `angreal.timeoutMs` controls the handshake and request
-budgets individually (10 seconds by default). Successful certificates are
-cached under `.lake/angreal` in the project working directory, keyed by
-canonical request and the oracle's advertised name and version. Cache hits
-are checked again. Disable caching with `set_option angreal.cache false`.
+or the session ends. `angreal.handshakeTimeoutMs` bounds starting the oracle
+and its handshake (30 seconds by default); `angreal.timeoutMs` bounds each
+request (10 seconds). Successful certificates are cached under `.lake/angreal`
+in the project working directory, keyed by canonical request and oracle name.
+The cache is read before any oracle starts, so a fully cached file needs no
+oracle. Cache hits are checked again; a hit that Lean rejects is dropped and
+requested from the oracle once. Disable caching with
+`set_option angreal.cache false`.
 
 The spec also defines HTTP POST. The v0 Lean client has no HTTP client: if
 `angreal.httpUrl` is set, it refuses unless `angreal.allowInternet` is enabled,

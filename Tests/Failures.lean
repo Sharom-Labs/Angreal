@@ -70,6 +70,13 @@ example (x y : ℚ) (h : x = 0)
     x ^ 15 = 0 := by
   angreal only [h, k]
 
+-- The handshake has its own deadline. A different command path forces a new child.
+/-- error: angreal: oracle timed out after 1 ms -/
+#guard_msgs (substring := true) in
+set_option angreal.handshakeTimeoutMs 1 in
+set_option angreal.oracleCommand "./Tests/../Tests/fake_oracle.py" in
+example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by angreal only [h]
+
 -- The handshake name must match the configured oracle; the session then restarts.
 /-- error: angreal: expected oracle 'other', got 'fixture' -/
 #guard_msgs (substring := true) in

@@ -17,23 +17,18 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as temporary:
 import Angreal
 import Mathlib.Algebra.Field.Rat
 set_option angreal.oracle "fixture"
-set_option angreal.oracleCommand {json.dumps(str(fixture))}
 example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by angreal only [h]
 example (y : ℚ) (hy : y = 0) : y ^ 2 = 0 := by angreal only [hy]
 example (x : ℚ) (h : x = 0) : x ^ 12 = 0 := by angreal only [h]
 """)
 
-    def run(version, succeeds=True):
+    def run(version, command=fixture):
         result = subprocess.run(
-            ["lean", code.name], cwd=project,
+            ["lean", f"-Dangreal.oracleCommand={command}", code.name], cwd=project,
             env={**os.environ, "ANGREAL_FIXTURE_LOG": str(log), "ANGREAL_FIXTURE_VERSION": version},
             capture_output=True, text=True, timeout=90,
         )
-        if succeeds:
-            assert result.returncode == 0, result.stdout + result.stderr
-        else:
-            assert result.returncode != 0, result.stdout + result.stderr
-            assert "Lean rejected the oracle certificate" in result.stdout, result.stdout + result.stderr
+        assert result.returncode == 0, result.stdout + result.stderr
 
     def requests():
         return [line.split() for line in log.read_text().splitlines()]
@@ -44,22 +39,26 @@ example (x : ℚ) (h : x = 0) : x ^ 12 = 0 := by angreal only [h]
     assert [row[1:] for row in first] == [["2", "1"], ["12", "2"]], first
     run("first")
     assert requests() == first, requests()
-    run("second")
-    assert len(requests()) == 4, requests()
+    # A fully cached file needs no oracle: this executable does not exist.
+    run("second", command=project / "missing-oracle")
+    assert requests() == first, requests()
     cache = list((project / ".lake/angreal").glob("*.json"))
-    assert len(cache) == 4, cache
+    assert len(cache) == 2, cache
+    assert all(json.loads(path.read_text())["version"] == "first" for path in cache), cache
     # Syntactically valid, but not a certificate. Lean rejects the replay, drops
     # the entry, and asks the oracle once per key.
+    wrong = {"cofactors": [[["1", []]]]}
     for path in cache:
         entry = json.loads(path.read_text())
-        entry["certificate"] = {"cofactors": [[["1", []]]]}
+        entry["certificate"] = wrong
         path.write_text(json.dumps(entry))
     run("second")
-    assert len(requests()) == 6, requests()
-    repaired = [json.loads(path.read_text())["certificate"] for path in cache]
-    assert sum(c != {"cofactors": [[["1", []]]]} for c in repaired) == 2, repaired
+    assert len(requests()) == 4, requests()
+    for path in cache:
+        entry = json.loads(path.read_text())
+        assert entry["certificate"] != wrong and entry["version"] == "second", entry
 
-print("Cache checks passed (session reuse, disk hit, version miss, rejected entry refetched).")
+print("Cache checks passed (session reuse, disk hit without an oracle, rejected entry refetched).")
 
 with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as temporary:
     project = Path(temporary)

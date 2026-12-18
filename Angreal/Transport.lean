@@ -17,7 +17,10 @@ register_option angreal.oracleCommand : String := {
   descr := "Executable for the selected Angreal oracle (not a shell command)" }
 register_option angreal.timeoutMs : Nat := {
   defValue := 10000
-  descr := "Deadline in milliseconds for each Angreal handshake and request" }
+  descr := "Deadline in milliseconds for each Angreal request" }
+register_option angreal.handshakeTimeoutMs : Nat := {
+  defValue := 30000
+  descr := "Deadline in milliseconds for starting an Angreal oracle and its handshake" }
 register_option angreal.cache : Bool := {
   defValue := true
   descr := "Read and write checked certificates in the project cache" }
@@ -88,8 +91,7 @@ private def terminate (child : Child) : BaseIO Unit := do
         child.kill
     discard child.wait
 
-private def exchange (child : Child) (message : Json) : CoreM Json := do
-  let timeout := angreal.timeoutMs.get (← getOptions)
+private def exchange (child : Child) (message : Json) (timeout : Nat) : CoreM Json := do
   let request := message.compress ++ "\n"
   if request.utf8ByteSize > maxFrame then throwError "angreal: request exceeds 1 MiB"
   let start ← IO.monoMsNow
@@ -127,7 +129,7 @@ private def startSession (launch : Launch) : CoreM Session := do
   catch error => throwError "angreal: could not start '{launch.command}': {error.toMessageData}"
   let accepted ← IO.mkRef false
   try
-    let hello ← exchange child (envelope "hello" "0")
+    let hello ← exchange child (envelope "hello" "0") (angreal.handshakeTimeoutMs.get (← getOptions))
     let identity ← checked (parseHello hello launch.name)
     let nextId ← IO.mkRef 1
     accepted.set true
@@ -139,13 +141,17 @@ structure Candidate where
   value : Json
   path : System.FilePath
   key : Json
+  /-- The answering oracle's version; empty for a cache hit. -/
+  version : String
   writeCache : Bool
   /-- Read from the cache rather than from the oracle. -/
   cached : Bool
 
-private def cacheKey (identity : OracleIdentity) (input : Json) : Json :=
+/-- The key omits the oracle version so that a cache hit needs no running oracle:
+every hit is checked again, and a rejected entry is dropped and refetched. -/
+private def cacheKey (name : String) (input : Json) : Json :=
   Json.mkObj [("protocol", toJson protocol), ("kind", toJson idealMembership),
-    ("name", toJson identity.name), ("version", toJson identity.version), ("input", input)]
+    ("name", toJson name), ("input", input)]
 
 private def readCache (path : System.FilePath) (key : Json) : IO (Option Json) := do
   try
@@ -167,7 +173,7 @@ def cacheAccepted (candidate : Candidate) : IO Unit := do
   try
     IO.FS.createDirAll directory
     IO.FS.writeFile temporary (Json.mkObj [("key", candidate.key),
-      ("certificate", candidate.value)]).compress
+      ("version", toJson candidate.version), ("certificate", candidate.value)]).compress
     IO.FS.rename temporary candidate.path
   catch _ =>
     try IO.FS.removeFile temporary catch _ => pure ()
@@ -181,8 +187,16 @@ def dropCached (candidate : Candidate) : IO Unit := do
 response. Switching configuration retires the previous child. -/
 def requestCertificate (input : Json) (variables hypotheses : Nat) (readCached := true) :
     CoreM Candidate := do
+  let options ← getOptions
+  let useCache := angreal.cache.get options
+  let key := cacheKey (angreal.oracle.get options) input
+  let path := (← IO.currentDir) / ".lake" / "angreal" / s!"{hash key.compress}.json"
+  -- Consult the cache before starting anything, so a fully cached file needs no oracle.
+  if useCache && readCached then
+    if let some value ← readCache path key then
+      if (parseCertificate variables hypotheses value).isOk then
+        return ⟨value, path, key, "", false, true⟩
   let launch ← configuration
-  let useCache := angreal.cache.get (← getOptions)
   repeat
     Core.checkInterrupted
     let result ← activeSession.tryAtomically (m := CoreM) do
@@ -196,17 +210,11 @@ def requestCertificate (input : Json) (variables hypotheses : Nat) (readCached :
             startSession launch
         | none => startSession launch
       set (some session)
-      let key := cacheKey session.identity input
-      let path := launch.project / ".lake" / "angreal" / s!"{hash key.compress}.json"
-      if useCache && readCached then
-        if let some value ← readCache path key then
-          if (parseCertificate variables hypotheses value).isOk then
-            return .ok ⟨value, path, key, false, true⟩
       let id ← session.nextId.modifyGet fun n => (toString n, n + 1)
       let correlated ← IO.mkRef false
       let answer ← try
-        let message ← exchange session.child <| envelope "request" id
-          [("kind", toJson idealMembership), ("input", input)]
+        let message ← exchange session.child (envelope "request" id
+          [("kind", toJson idealMembership), ("input", input)]) (angreal.timeoutMs.get options)
         let answer ← checked (parseAnswer message id)
         if let .certificate value := answer then
           discard <| checked (parseCertificate variables hypotheses value)
@@ -218,7 +226,7 @@ def requestCertificate (input : Json) (variables hypotheses : Nat) (readCached :
           set (none : Option Session)
           terminate session.child
       match answer with
-      | .certificate value => return .ok ⟨value, path, key, useCache, false⟩
+      | .certificate value => return .ok ⟨value, path, key, session.identity.version, useCache, false⟩
       | .rejected reason => return .error reason
     match result with
     | some answer => return ← checked answer
