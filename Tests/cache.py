@@ -33,6 +33,7 @@ example (x : ℚ) (h : x = 0) : x ^ 12 = 0 := by angreal only [h]
         result = subprocess.run(
             ["lean", f"-Dangreal.oracleCommand={command}", str(code)], cwd=elsewhere,
             env={**os.environ, "ANGREAL_FIXTURE_LOG": str(log), "ANGREAL_FIXTURE_VERSION": version,
+                 "ANGREAL_FIXTURE_CWD": str(project.resolve()),
                  "ANGREAL_FIXTURE_INVALID_CERTIFICATE": "1" if bad_certificate else ""},
             capture_output=True, text=True, timeout=90,
         )
@@ -101,6 +102,17 @@ set_option angreal.oracle "fixture"
     assert len(requests()) == len(before) + 1, requests()
     code.write_text(prefix + rational)
     run("offline", command=project / "missing-oracle")
+
+    # Make publishing fail without making the directory unwritable (this
+    # also works for a privileged test runner). The proof doesn't depend on
+    # publishing, and the failed rename must not leave a temporary behind.
+    for path in cache:
+        path.unlink()
+        path.mkdir()
+    code.write_text(prefix + rational.replace("2*x", "x").replace("16", "2"))
+    run("rename-blocked")
+    assert list(directory.glob("tmp-*")) == [recent]
+    assert all(path.is_dir() for path in cache)
 
 
 with tempfile.TemporaryDirectory() as temporary:

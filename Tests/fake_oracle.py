@@ -7,6 +7,10 @@ import signal
 import sys
 import time
 
+expected_cwd = os.getenv("ANGREAL_FIXTURE_CWD")
+if expected_cwd and os.getcwd() != expected_cwd:
+    sys.exit("fixture was launched outside the goal's workspace")
+
 for line in sys.stdin:
     request = json.loads(line)
     reply = {"protocol": "angreal/0", "id": request["id"]}
