@@ -17,7 +17,9 @@ The client starts with `hello`, waits for `hello_result`, then sends requests on
 at a time. Each request has exactly one terminal response; unsolicited messages
 are not allowed. Reuse the child for the session. Close stdin to end an idle
 session; after EOF or a protocol failure the next exchange needs a new child
-and handshake.
+and handshake. A client may die mid-request without terminating the child, so
+an oracle must exit promptly when its stdin hangs up, abandoning any
+computation in progress, and should bound its own resource use.
 
 For HTTP, POST the same JSON object to the configured endpoint with
 `Content-Type: application/json`. A successful exchange has status 200 and one

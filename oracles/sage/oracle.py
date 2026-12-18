@@ -1,10 +1,54 @@
 """Angreal v0 local oracle. Run with `sage -python oracle.py`."""
 
 import json
+import os
+import resource
+import select
+import signal
 import sys
 
-from sage.all import PolynomialRing, QQ
-from sage.version import version
+
+def watch_client():
+    """Kill this oracle when its client closes stdin, even mid-computation.
+
+    Lean starts the oracle in its own session, so a client that dies during a
+    request (an editor killing its worker, Ctrl-C on `lake build`) would leave
+    Sage computing. Singular holds the GIL, so a thread cannot watch; a process
+    forked before Sage is imported polls stdin for hang-up instead.
+    """
+    oracle = os.getpid()
+    if os.fork() != 0:
+        return
+    # Hold no pipe the client reads, so the client still sees EOF if we crash.
+    devnull = os.open(os.devnull, os.O_RDWR)
+    os.dup2(devnull, 1)
+    os.dup2(devnull, 2)
+    poller = select.poll()
+    poller.register(0, select.POLLHUP)
+    while os.getppid() == oracle:
+        if poller.poll(250):
+            try:
+                os.kill(oracle, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            break
+    os._exit(0)
+
+
+def limit_cpu():
+    """Backstop: bound the cumulative CPU seconds of the whole session."""
+    seconds = int(os.environ.get("ANGREAL_SAGE_CPU_SECONDS", "3600"))
+    _, hard = resource.getrlimit(resource.RLIMIT_CPU)
+    if hard != resource.RLIM_INFINITY:
+        seconds = min(seconds, hard)
+    resource.setrlimit(resource.RLIMIT_CPU, (seconds, hard))
+
+
+watch_client()
+limit_cpu()
+
+from sage.all import PolynomialRing, QQ  # noqa: E402
+from sage.version import version  # noqa: E402
 
 PROTOCOL = "angreal/0"
 KIND = "ideal_membership"
