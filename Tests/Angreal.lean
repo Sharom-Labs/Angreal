@@ -36,3 +36,17 @@ example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by
 set_option angreal.oracle "unconfigured" in
 example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by
   linear_combination (x) * h
+
+/--
+info: Try this:
+  [apply] (expose_names; linear_combination (x) * h)
+-/
+#guard_msgs in
+example (x : ℚ) : x = 0 → x ^ 2 = 0 := by
+  intro
+  angreal
+
+set_option angreal.oracle "unconfigured" in
+example (x : ℚ) : x = 0 → x ^ 2 = 0 := by
+  intro
+  (expose_names; linear_combination (x) * h)

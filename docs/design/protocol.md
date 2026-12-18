@@ -79,8 +79,8 @@ request envelope may receive a correlated error without closing the session.
 If a frame or its envelope cannot be read reliably, the oracle must close the
 session; it may first send a best-effort error diagnostic. Use an empty `id`
 or `kind` where the field cannot be recovered. Such a diagnostic is not a
-correlated response and the client must discard the connection. A failed hello may return
-`type: "hello_result"` with the same `error` shape instead of `oracle`.
+correlated response and the client must discard the connection. A failed hello
+may return `type: "hello_result"` with the same `error` shape instead of `oracle`.
 `not_found` does not certify non-membership. Error text is diagnostic, not code.
 
 Clients set local deadlines for hello and request. On timeout or cancellation,

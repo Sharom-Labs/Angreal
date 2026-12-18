@@ -5,6 +5,7 @@ public import Mathlib.Tactic.LinearCombination
 public import Mathlib.Tactic.NormNum.OfScientific
 public meta import Mathlib.Tactic.Ring.Basic
 public meta import Lean.Meta.Tactic.TryThis
+public meta import Lean.Meta.Tactic.ExposeNames
 
 public meta section
 
@@ -36,7 +37,7 @@ private def normalize {u : Level} {α : Q(Type u)} {s : Q(CommSemiring $α)}
 private structure Equation where
   left : Expr
   right : Expr
-  proof : TSyntax `term
+  proof : Expr
 
 private def collect (carrier : Expr) (selected : Option (Array (TSyntax `term))) : TacticM (Array Equation) := do
   let mut equations := #[]
@@ -48,13 +49,13 @@ private def collect (carrier : Expr) (selected : Option (Array (TSyntax `term)))
         | throwErrorAt term "angreal: expected an equality hypothesis"
       unless ← isDefEq type carrier do
         throwErrorAt term "angreal: hypothesis and goal must have the same ring type"
-      equations := equations.push ⟨lhs, rhs, term⟩
+      equations := equations.push ⟨lhs, rhs, ← instantiateMVars proof⟩
   else
     for declaration in ← getLCtx do
       unless declaration.isImplementationDetail do
         if let some (type, lhs, rhs) := (← whnf declaration.type).eq? then
           if ← isDefEq type carrier then
-            equations := equations.push ⟨lhs, rhs, ⟨← PrettyPrinter.delab declaration.toExpr⟩⟩
+            equations := equations.push ⟨lhs, rhs, declaration.toExpr⟩
   return equations
 
 private def request (lhs rhs : Expr) (equations : Array Equation) :
@@ -103,14 +104,14 @@ private def polynomialSyntax (atoms : Array (TSyntax `term)) (value : Polynomial
       | some previous => some <$> `($previous + $finished)
   return sum
 
-private def combination (atoms : Array (TSyntax `term)) (equations : Array Equation)
+private def combination (atoms proofs : Array (TSyntax `term))
     (cofactors : Array Polynomial) : MacroM (TSyntax `tactic) := do
   let mut sum := none
-  for (equation, cofactor) in equations.zip cofactors do
+  for (proof, cofactor) in proofs.zip cofactors do
     let some scalar ← polynomialSyntax atoms cofactor | continue
     let term ← if (cofactor[0]?).any (fun c => cofactor.size == 1 && c.coefficient == 1 && c.powers.isEmpty) then
-      pure equation.proof
-    else `(($scalar) * $(equation.proof))
+      pure proof
+    else `(($scalar) * $(proof))
     sum ← match sum with
       | none => pure (some term)
       | some previous => some <$> `($previous + $term)
@@ -133,16 +134,27 @@ elab_rules : tactic
     let cofactors ← match parseCertificate atoms.size equations.size candidate.value with
       | .ok value => pure value
       | .error error => throwError "angreal: invalid certificate: {error}"
-    let atomTerms ← atoms.mapM fun atom => return ⟨← PrettyPrinter.delab atom⟩
-    let certificate ← liftMacroM (combination atomTerms equations cofactors)
-    try
-      withoutRecover <| evalTactic certificate
-      unless ← goal.isAssigned do throwError "certificate did not close the goal"
-      -- An assigned goal can still refer to unsolved subgoals.
-      unless (← getGoals).isEmpty do throwError "certificate left goals unsolved"
-    catch error =>
-      throwError "angreal: Lean rejected the oracle certificate\n{error.toMessageData}"
-    cacheAccepted candidate
-    Lean.Meta.Tactic.TryThis.addSuggestion token certificate (origSpan? := (← getRef))
+    let original ← getLCtx
+    let namedGoal ← goal.exposeNames
+    let mut needsExposedNames := false
+    for declaration in (← namedGoal.getDecl).lctx do
+      if (original.get! declaration.fvarId).userName != declaration.userName then
+        needsExposedNames := true
+    replaceMainGoal [namedGoal]
+    withMainContext do
+      let atomTerms ← atoms.mapM fun atom => return ⟨← PrettyPrinter.delab atom⟩
+      let proofs ← equations.mapM fun equation => return ⟨← PrettyPrinter.delab equation.proof⟩
+      let certificate ← liftMacroM (combination atomTerms proofs cofactors)
+      try
+        withoutRecover <| evalTactic certificate
+        unless ← namedGoal.isAssigned do throwError "certificate did not close the goal"
+        -- An assigned goal can still refer to unsolved subgoals.
+        unless (← getGoals).isEmpty do throwError "certificate left goals unsolved"
+      catch error =>
+        throwError "angreal: Lean rejected the oracle certificate\n{error.toMessageData}"
+      cacheAccepted candidate
+      let suggestion ← if needsExposedNames then `(tactic| (expose_names; $certificate))
+        else pure certificate
+      Lean.Meta.Tactic.TryThis.addSuggestion token suggestion (origSpan? := (← getRef))
 
 end Angreal
