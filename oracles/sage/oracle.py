@@ -161,6 +161,10 @@ def error(output, identifier, kind, code, message):
 
 
 def worker(output):
+    import sage.all  # Load native libraries before advertising readiness.
+
+    output.write(b"ready\n")
+    output.flush()
     while frame := sys.stdin.buffer.readline(FRAME_LIMIT + 1):
         solve(output, parse_frame(frame))
 
@@ -206,18 +210,33 @@ class SageWorker:
             self.process.stdout.close()
             self.process = None
 
+    def start(self, check):
+        self.process = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--worker"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+        )
+        self.monitor = self.psutil.Process(self.process.pid)
+        if self.transfer(b"", check) != b"ready\n":
+            raise OSError("Sage worker did not report readiness")
+
+    def warm_up(self):
+        # The client has a separate handshake deadline. Do not charge cold
+        # imports to the first proof request or confuse startup with solving.
+        started = time.monotonic()
+
+        def check():
+            if time.monotonic() - started >= 25:
+                raise ResourceLimit("Sage startup exceeded 25 s")
+            if self.monitor.memory_info().rss > max(512 * 1024**2, self.limits[2]):
+                raise ResourceLimit("Sage startup exceeded its RSS allowance")
+
+        self.start(check)
+
     def exchange(self, frame):
         cpu, wall, memory = self.limits
         started = time.monotonic()
-        if self.process is None:
-            self.process = subprocess.Popen(
-                [sys.executable, os.path.abspath(__file__), "--worker"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
-            )
-            self.monitor = self.psutil.Process(self.process.pid)
-            baseline = 0.0
-        else:
-            baseline = self.cpu_seconds()
+        baseline = self.cpu_seconds() if self.process is not None else 0.0
+
         def check_limits():
             if time.monotonic() - started >= wall:
                 raise ResourceLimit(f"wall deadline exceeded ({wall:g} s)")
@@ -226,13 +245,19 @@ class SageWorker:
             if self.monitor.memory_info().rss > memory:
                 raise ResourceLimit(f"worker RSS exceeded {memory // 1024**2} MiB")
 
+        if self.process is None:
+            self.start(check_limits)
+        return self.transfer(frame, check_limits)
+
+    def transfer(self, frame, check_limits):
         source, sink = self.process.stdout.fileno(), self.process.stdin.fileno()
         client = sys.stdin.fileno()
         os.set_blocking(sink, False)
         poller = select.poll()
         poller.register(client, select.POLLHUP | select.POLLERR)
         poller.register(source, select.POLLIN)
-        poller.register(sink, select.POLLOUT)
+        if frame:
+            poller.register(sink, select.POLLOUT)
         pending = memoryview(frame)
         response = bytearray()
         while True:
@@ -299,11 +324,21 @@ def session(output, cleanup):
                 reply(output, "hello_result", identifier, error={
                     "code": "internal", "message": str(failure)[:512]})
                 return
+            solver = SageWorker(psutil, caps)
+            cleanup.callback(solver.close)
+            try:
+                solver.warm_up()
+            except ClientClosed:
+                return
+            except (ResourceLimit, OSError, psutil.Error) as failure:
+                reply(output, "hello_result", identifier, error={
+                    "code": "resource_limit" if isinstance(failure, ResourceLimit) else "internal",
+                    "message": str(failure)[:512],
+                })
+                return
             reply(output, "hello_result", identifier, oracle={
                 "name": "sage", "version": f"2+sage-{version}", "capabilities": [KIND],
             })
-            solver = SageWorker(psutil, caps)
-            cleanup.callback(solver.close)
             continue
         if solver is None or request.get("type") != "request" or not isinstance(request.get("kind"), str):
             return

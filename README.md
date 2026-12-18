@@ -56,7 +56,8 @@ set_option angreal.oracleCommand "/absolute/path/to/verin-oracle"
 
 Lean reuses the protocol session until it fails, the configuration changes,
 or the session ends. `angreal.handshakeTimeoutMs` bounds startup and the
-handshake (30 seconds); `angreal.timeoutMs` bounds each request (10 seconds).
+handshake (30 seconds, including an initial Sage warm-up);
+`angreal.timeoutMs` bounds each request (10 seconds).
 The bundled Sage oracle keeps a worker warm and gives each request its own
 budget: 7 CPU seconds, 8 wall seconds and 512 MiB of worker resident memory
 by default. The oracle discards a worker that exceeds its limits. Override
