@@ -60,6 +60,16 @@ example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by angreal only [h]
 #guard_msgs (substring := true) in
 example (x : ℚ) (h : x = 0) : x ^ 11 = 0 := by angreal only [h]
 
+-- `↑⟨y, ⋯⟩` does not elaborate on its own. Its error must reject the
+-- certificate, not close the goal with `sorry` because `k` contributes zero.
+/-- error: angreal: Lean rejected the oracle certificate
+certificate elaborated with errors -/
+#guard_msgs in
+example (x y : ℚ) (h : x = 0)
+    (k : ((⟨y, rfl⟩ : {z : ℚ // z = y}) : ℚ) = ((⟨y, rfl⟩ : {z : ℚ // z = y}) : ℚ)) :
+    x ^ 15 = 0 := by
+  angreal only [h, k]
+
 -- The handshake name must match the configured oracle; the session then restarts.
 /-- error: angreal: expected oracle 'other', got 'fixture' -/
 #guard_msgs (substring := true) in

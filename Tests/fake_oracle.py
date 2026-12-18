@@ -48,6 +48,10 @@ for line in sys.stdin:
             reply.update(certificate={"cofactors": [[["1", [[0, 13]]]]]})
             print(json.dumps(reply)[:-1] + ',"padding":1e100000}', flush=True)
             continue
+        elif exponent == 15:
+            # Put the second atom, which does not elaborate on its own, on a
+            # hypothesis that contributes nothing to the sum.
+            reply.update(certificate={"cofactors": [[["1", [[0, 14]]]], [["1", [[1, 1]]]]]})
         elif exponent == 11:
             # A valid JSON prefix is not a complete response frame.
             sys.stdout.write(json.dumps(reply))

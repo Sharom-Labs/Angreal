@@ -148,8 +148,18 @@ elab_rules : tactic
       let proofs ← equations.mapM fun equation => return ⟨← PrettyPrinter.delab equation.proof⟩
       let certificate ← liftMacroM (combination atomTerms proofs cofactors)
       try
-        withoutRecover <| evalTactic certificate
+        -- `linear_combination` elaborates its argument with the ambient
+        -- `errToSorry`, which `withoutRecover` does not clear.
+        Term.withoutErrToSorry <| withoutRecover <| evalTactic certificate
         unless ← namedGoal.isAssigned do throwError "certificate did not close the goal"
+        -- An elaboration error leaves a synthetic `sorry`, or a hole that the
+        -- end of the declaration turns into one.
+        let proof ← instantiateMVars (.mvar namedGoal)
+        let mut known ← getMVars (← namedGoal.getType)
+        for equation in equations do
+          known := known ++ (← getMVars equation.proof)
+        if proof.hasSyntheticSorry || (← getMVars proof).any (!known.contains ·) then
+          throwError "certificate elaborated with errors"
         -- An assigned goal can still refer to unsolved subgoals.
         unless (← getGoals).isEmpty do throwError "certificate left goals unsolved"
       catch error =>
