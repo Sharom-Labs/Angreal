@@ -1,0 +1,147 @@
+module
+
+public meta import Angreal.Transport
+public import Mathlib.Tactic.LinearCombination
+public meta import Mathlib.Tactic.Ring.Basic
+public meta import Lean.Meta.Tactic.TryThis
+
+public meta section
+
+namespace Angreal
+open Lean Meta Elab Tactic Qq Mathlib.Tactic Mathlib.Tactic.Ring
+
+private def monomial {u : Level} {α : Q(Type u)} {s : Q(CommSemiring $α)}
+    {e : Q($α)} (product : Common.ExProd RatCoeff s e) (powers : Powers := #[]) : MetaM Term := do
+  match e, product with
+  | _, .const coefficient => return ⟨coefficient.value, powers.qsort (fun a b => a.1 < b.1)⟩
+  | _, .mul (.atom index) (.const exponent) rest =>
+    let degree := exponent.value.num.toNat
+    unless degree > 0 && degree < 2^53 && exponent.value.den == 1 do
+      throwError "angreal: polynomial exponent is out of range"
+    monomial rest (powers.push (index, degree))
+  | _, .mul _ _ _ => throwError "angreal: expected a polynomial with constant exponents"
+
+private def polynomial {u : Level} {α : Q(Type u)} {s : Q(CommSemiring $α)}
+    {e : Q($α)} (sum : Common.ExSum RatCoeff s e) : MetaM Polynomial := do
+  match e, sum with
+  | _, .zero => return #[]
+  | _, .add product rest => return (← polynomial rest).push (← monomial product)
+
+private def normalize {u : Level} {α : Q(Type u)} {s : Q(CommSemiring $α)}
+    (cache : Common.Cache s) (expression : Q($α)) : AtomM Polynomial := do
+  let ⟨_, sum, _⟩ ← Common.eval rcℕ (ringCompute cache) cache expression
+  polynomial sum
+
+private structure Equation where
+  left : Expr
+  right : Expr
+  proof : TSyntax `term
+
+private def collect (carrier : Expr) (selected : Option (Array (TSyntax `term))) : TacticM (Array Equation) := do
+  let mut equations := #[]
+  if let some terms := selected then
+    for term in terms do
+      let proof ← Elab.Term.elabTerm term none
+      Elab.Term.synthesizeSyntheticMVarsNoPostponing
+      let some (type, lhs, rhs) := (← whnf (← inferType proof)).eq?
+        | throwErrorAt term "angreal: expected an equality hypothesis"
+      unless ← isDefEq type carrier do
+        throwErrorAt term "angreal: hypothesis and goal must have the same ring type"
+      equations := equations.push ⟨lhs, rhs, term⟩
+  else
+    for declaration in ← getLCtx do
+      unless declaration.isImplementationDetail do
+        if let some (type, lhs, rhs) := (← whnf declaration.type).eq? then
+          if ← isDefEq type carrier then
+            equations := equations.push ⟨lhs, rhs, ⟨← PrettyPrinter.delab declaration.toExpr⟩⟩
+  return equations
+
+private def request (lhs rhs : Expr) (equations : Array Equation) :
+    MetaM (Array Expr × Json) := do
+  let ⟨u, α, lhs⟩ ← inferTypeQ' lhs
+  let rhs : Q($α) := rhs
+  let _ring ← synthInstanceQ q(CommRing $α)
+  let semiring : Q(CommSemiring $α) ← synthInstanceQ q(CommSemiring $α)
+  let cache ← Common.mkCache semiring
+  let action : AtomM (Array Expr × Json) := do
+    let goal ← normalize cache q($lhs - $rhs)
+    let hypotheses ← equations.mapM fun equation => do
+      let lhs : Q($α) := equation.left
+      let rhs : Q($α) := equation.right
+      normalize cache q($lhs - $rhs)
+    let atoms := (← getThe AtomM.State).atoms
+    return (atoms, inputJson atoms.size hypotheses goal)
+  AtomM.run .reducible action
+
+private def signedInteger (value : Int) : MacroM (TSyntax `term) := do
+  let numerator := Syntax.mkNumLit (toString value.natAbs)
+  if value < 0 then `(-$numerator) else `($numerator)
+
+private def coefficientSyntax (value : Rat) : MacroM (TSyntax `term) := do
+  let numerator ← signedInteger value.num
+  if value.den == 1 then return numerator
+  let denominator := Syntax.mkNumLit (toString value.den)
+  `(($numerator / $denominator))
+
+private def polynomialSyntax (atoms : Array (TSyntax `term)) (value : Polynomial) :
+    MacroM (Option (TSyntax `term)) := do
+  let mut sum := none
+  for term in value do
+    let mut product ← if term.coefficient == 1 && !term.powers.isEmpty then pure none
+      else some <$> coefficientSyntax term.coefficient
+    for (index, exponent) in term.powers do
+      let atom := atoms[index]!
+      let factor ← if exponent == 1 then pure atom
+        else `(($atom) ^ $(Syntax.mkNumLit (toString exponent)))
+      product ← match product with
+        | none => pure (some factor)
+        | some previous => some <$> `($previous * $factor)
+    let some finished := product | unreachable!
+    sum ← match sum with
+      | none => pure (some finished)
+      | some previous => some <$> `($previous + $finished)
+  return sum
+
+private def combination (atoms : Array (TSyntax `term)) (equations : Array Equation)
+    (cofactors : Array Polynomial) : MacroM (TSyntax `tactic) := do
+  let mut sum := none
+  for (equation, cofactor) in equations.zip cofactors do
+    let some scalar ← polynomialSyntax atoms cofactor | continue
+    let term ← if (cofactor[0]?).any (fun c => cofactor.size == 1 && c.coefficient == 1 && c.powers.isEmpty) then
+      pure equation.proof
+    else `(($scalar) * $(equation.proof))
+    sum ← match sum with
+      | none => pure (some term)
+      | some previous => some <$> `($previous + $term)
+  match sum with
+  | none => `(tactic| linear_combination)
+  | some term => `(tactic| linear_combination $term:term)
+
+/-- Ask the configured local oracle for an ideal-membership certificate,
+then run and suggest the corresponding `linear_combination` proof. -/
+syntax (name := angreal) "angreal" (" only " "[" term,* "]")? : tactic
+
+elab_rules : tactic
+  | `(tactic| angreal%$token $[only [$terms,*]]?) => focus <| withMainContext do
+    let goal ← getMainGoal
+    let some (carrier, lhs, rhs) := (← whnf (← goal.getType)).eq?
+      | throwError "angreal: the goal must be an equality in a commutative ring"
+    let equations ← collect carrier (terms.map (·.getElems))
+    let (atoms, input) ← request lhs rhs equations
+    let candidate ← requestCertificate input atoms.size equations.size
+    let cofactors ← match parseCertificate atoms.size equations.size candidate.value with
+      | .ok value => pure value
+      | .error error => throwError "angreal: invalid certificate: {error}"
+    let atomTerms ← atoms.mapM fun atom => return ⟨← PrettyPrinter.delab atom⟩
+    let certificate ← liftMacroM (combination atomTerms equations cofactors)
+    try
+      withoutRecover <| evalTactic certificate
+      unless ← goal.isAssigned do throwError "certificate did not close the goal"
+      -- An assigned goal can still refer to unsolved subgoals.
+      unless (← getGoals).isEmpty do throwError "certificate left goals unsolved"
+    catch error =>
+      throwError "angreal: Lean rejected the oracle certificate\n{error.toMessageData}"
+    cacheAccepted candidate
+    Lean.Meta.Tactic.TryThis.addSuggestion token certificate (origSpan? := (← getRef))
+
+end Angreal

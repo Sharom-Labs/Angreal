@@ -1,3 +1,3 @@
 module
 
-public meta import Angreal.Transport
+public import Angreal.Tactic
