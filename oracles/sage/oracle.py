@@ -1,14 +1,12 @@
 """Angreal v0 local oracle. Run with `sage -python oracle.py`."""
 
+import contextlib
 import json
 import math
 import os
-import resource
 import select
-import signal
 import subprocess
 import sys
-import tempfile
 import time
 
 PROTOCOL = "angreal/0"
@@ -162,14 +160,12 @@ def error(output, identifier, kind, code, message):
           error={"code": code, "message": message[:512]})
 
 
-def worker(output, seconds):
-    # A worker lives for exactly one request. The hard limit is inherited;
-    # the soft limit is set before importing Sage or evaluating the request.
-    _, hard = resource.getrlimit(resource.RLIMIT_CPU)
-    if hard != resource.RLIM_INFINITY:
-        seconds = min(seconds, hard)
-    resource.setrlimit(resource.RLIMIT_CPU, (seconds, hard))
-    request = parse_frame(sys.stdin.buffer.read(FRAME_LIMIT))
+def worker(output):
+    while frame := sys.stdin.buffer.readline(FRAME_LIMIT + 1):
+        solve(output, parse_frame(frame))
+
+
+def solve(output, request):
     identifier, kind = request["id"], request["kind"]
     try:
         cofactors = membership(request.get("input"))
@@ -186,62 +182,94 @@ def worker(output, seconds):
         error(output, identifier, kind, "internal", str(failure))
 
 
-def supervise(output, frame, identifier, kind, caps):
-    """Return False when the client has closed stdin. Always reap the worker."""
-    import psutil
+class ResourceLimit(Exception):
+    pass
 
-    cpu, wall, memory = caps
-    with tempfile.TemporaryFile() as request, tempfile.TemporaryFile() as response:
-        request.write(frame)
-        request.seek(0)
+
+class ClientClosed(Exception):
+    pass
+
+
+class SageWorker:
+    """Keep Sage warm while the parent independently monitors each request."""
+
+    def __init__(self, psutil, limits):
+        self.psutil = psutil
+        self.limits = limits
+        self.process = None
+
+    def close(self):
+        if self.process is not None:
+            self.process.kill()
+            self.process.wait()
+            self.process.stdin.close()
+            self.process.stdout.close()
+            self.process = None
+
+    def exchange(self, frame):
+        cpu, wall, memory = self.limits
         started = time.monotonic()
-        child = subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "--worker", str(cpu)],
-            stdin=request, stdout=response,
-        )
-        try:
-            poller = select.poll()
-            poller.register(sys.stdin.fileno(), select.POLLHUP | select.POLLERR)
-            monitor = psutil.Process(child.pid)
-            while True:
-                if poller.poll(0):
-                    return False
-                status = child.poll()
-                if status is not None:
-                    break
-                if time.monotonic() - started >= wall:
-                    error(output, identifier, kind, "resource_limit", f"wall deadline exceeded ({wall:g} s)")
-                    return True
-                try:
-                    rss = monitor.memory_info().rss
-                except psutil.NoSuchProcess:
-                    # The worker exited after poll(); collect it on the next pass.
-                    continue
-                if rss > memory:
-                    error(output, identifier, kind, "resource_limit", f"worker RSS exceeded {memory // 1024**2} MiB")
-                    return True
-                if poller.poll(20):
-                    return False
-            if status == -signal.SIGXCPU:
-                error(output, identifier, kind, "resource_limit", f"CPU deadline exceeded ({cpu} s)")
-            elif status:
-                error(output, identifier, kind, "internal", f"Sage worker exited with status {status}")
-            else:
-                response.seek(0)
-                result = response.read(FRAME_LIMIT + 1)
-                if len(result) > FRAME_LIMIT or not result.endswith(b"\n"):
-                    error(output, identifier, kind, "internal", "Sage worker did not return a bounded frame")
-                else:
-                    output.write(result)
-                    output.flush()
-            return True
-        finally:
-            child.kill()
-            child.wait()
+        if self.process is None:
+            self.process = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "--worker"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+            )
+            self.monitor = self.psutil.Process(self.process.pid)
+            baseline = 0.0
+        else:
+            baseline = self.cpu_seconds()
+        source, sink = self.process.stdout.fileno(), self.process.stdin.fileno()
+        client = sys.stdin.fileno()
+        os.set_blocking(sink, False)
+        poller = select.poll()
+        poller.register(client, select.POLLHUP | select.POLLERR)
+        poller.register(source, select.POLLIN)
+        poller.register(sink, select.POLLOUT)
+        pending = memoryview(frame)
+        response = bytearray()
+        while True:
+            if time.monotonic() - started >= wall:
+                raise ResourceLimit(f"wall deadline exceeded ({wall:g} s)")
+            if self.cpu_seconds() - baseline >= cpu:
+                raise ResourceLimit(f"CPU deadline exceeded ({cpu} s)")
+            if self.monitor.memory_info().rss > memory:
+                raise ResourceLimit(f"worker RSS exceeded {memory // 1024**2} MiB")
+            events = poller.poll(20)
+            if any(fd == client for fd, _ in events):
+                raise ClientClosed
+            for fd, _ in events:
+                if fd == sink:
+                    try:
+                        pending = pending[os.write(sink, pending):]
+                    except BlockingIOError:
+                        continue
+                    if not pending:
+                        poller.unregister(sink)
+                elif fd == source:
+                    data = os.read(source, 65536)
+                    if not data:
+                        raise OSError("Sage worker closed its response stream")
+                    response.extend(data)
+                    if len(response) > FRAME_LIMIT:
+                        raise ResourceLimit("response exceeds 1 MiB")
+                    if b"\n" in data:
+                        if not response.endswith(b"\n") or response.count(b"\n") != 1:
+                            raise OSError("Sage worker did not return one bounded frame")
+                        return response
+
+    def cpu_seconds(self):
+        times = self.monitor.cpu_times()
+        return times.user + times.system
 
 
 def main(output):
-    greeted = False
+    # Keep the worker slot accessible to cleanup on every session exit.
+    with contextlib.ExitStack() as cleanup:
+        session(output, cleanup)
+
+
+def session(output, cleanup):
+    solver = None
     while frame := sys.stdin.buffer.readline(FRAME_LIMIT + 1):
         if len(frame) > FRAME_LIMIT or not frame.endswith(b"\n"):
             return
@@ -254,7 +282,7 @@ def main(output):
         identifier = request.get("id")
         if not isinstance(identifier, str):
             return
-        if not greeted and request.get("type") == "hello":
+        if solver is None and request.get("type") == "hello":
             if not safe_correlation(identifier):
                 return
             try:
@@ -268,9 +296,10 @@ def main(output):
             reply(output, "hello_result", identifier, oracle={
                 "name": "sage", "version": f"2+sage-{version}", "capabilities": [KIND],
             })
-            greeted = True
+            solver = SageWorker(psutil, caps)
+            cleanup.callback(solver.close)
             continue
-        if not greeted or request.get("type") != "request" or not isinstance(request.get("kind"), str):
+        if solver is None or request.get("type") != "request" or not isinstance(request.get("kind"), str):
             return
         kind = request["kind"]
         if not safe_correlation(identifier, kind):
@@ -278,15 +307,26 @@ def main(output):
         if kind != KIND:
             error(output, identifier, kind, "unsupported", "unknown certificate kind")
             continue
-        if not supervise(output, frame, identifier, kind, caps):
+        try:
+            answer = solver.exchange(frame)
+        except ClientClosed:
             return
+        except ResourceLimit as failure:
+            solver.close()
+            error(output, identifier, kind, "resource_limit", str(failure))
+        except (OSError, psutil.Error) as failure:
+            solver.close()
+            error(output, identifier, kind, "internal", str(failure))
+        else:
+            output.write(answer)
+            output.flush()
 
 
 if __name__ == "__main__":
     with protocol_output() as output:
         try:
             if sys.argv[1:2] == ["--worker"]:
-                worker(output, int(sys.argv[2]))
+                worker(output)
             else:
                 main(output)
         except BrokenPipeError:
