@@ -1,0 +1,208 @@
+module
+
+public meta import Angreal.Protocol
+public meta import Lean.CoreM
+public meta import Std.Sync.Mutex
+
+public meta section
+
+open Lean
+namespace Angreal
+
+register_option angreal.oracle : String := {
+  defValue := "sage"
+  descr := "Expected name of the Angreal oracle" }
+register_option angreal.oracleCommand : String := {
+  defValue := ""
+  descr := "Executable for the selected Angreal oracle (not a shell command)" }
+register_option angreal.timeoutMs : Nat := {
+  defValue := 10000
+  descr := "Deadline in milliseconds for each Angreal handshake and request" }
+register_option angreal.httpUrl : String := {
+  defValue := ""
+  descr := "HTTP endpoint for Angreal (v0 client does not implement HTTP)" }
+register_option angreal.allowInternet : Bool := {
+  defValue := false
+  descr := "Explicitly opt into sending requests to the configured HTTP endpoint" }
+
+private def stdio : IO.Process.StdioConfig := ⟨.piped, .piped, .null⟩
+private abbrev Child := IO.Process.Child stdio
+
+private structure Launch where
+  name : String
+  command : String
+  args : Array String
+  project : System.FilePath
+  deriving BEq
+
+private structure Session where
+  launch : Launch
+  child : Child
+  identity : OracleIdentity
+  nextId : IO.Ref Nat
+
+private initialize sessions : Std.Mutex (List Session) ← Std.Mutex.new []
+
+private def configuration : CoreM Launch := do
+  let options ← getOptions
+  unless (angreal.httpUrl.get options).isEmpty do
+    unless angreal.allowInternet.get options do
+      throwError "angreal: HTTP is disabled; set angreal.allowInternet true to opt in"
+    throwError "angreal: HTTP transport is not implemented in v0; configure a local oracle"
+  let name := angreal.oracle.get options
+  let project ← IO.currentDir
+  let command := angreal.oracleCommand.get options
+  if !command.isEmpty then return ⟨name, command, #[], project⟩
+  if name == "sage" then
+    return ⟨name, "/usr/local/bin/sage", #["-python", (project / "oracles/sage/oracle.py").toString], project⟩
+  throwError "angreal: set angreal.oracleCommand to the executable for '{name}'"
+
+private def readFrame (handle : IO.FS.Handle) : IO String := do
+  let mut buffer := ByteArray.empty
+  for _ in [:maxFrame] do
+    let byte ← handle.read 1
+    if byte.isEmpty then
+      throw <| IO.userError "oracle closed stdout (crashed or sent an incomplete frame)"
+    if byte[0]! == 10 then
+      let some line := String.fromUTF8? buffer | throw <| IO.userError "oracle sent invalid UTF-8"
+      return line
+    buffer := buffer.push byte[0]!
+  throw <| IO.userError "oracle response exceeds 1 MiB"
+
+private def terminate (child : Child) : BaseIO Unit := do
+  let _ ← IO.asTask (prio := .dedicated) do
+    if (← child.tryWait).isNone then
+      if !System.Platform.isWindows then
+        -- The child has its own process group. SIGKILL also stops a backend
+        -- that ignores SIGTERM, and closes pipes held by its workers.
+        let killed ← IO.Process.output { cmd := "/bin/kill", args := #["-KILL", "--", s!"-{child.pid}"] }
+        if killed.exitCode != 0 then child.kill
+      else
+        child.kill
+    discard child.wait
+
+private def exchange (child : Child) (message : Json) : CoreM Json := do
+  let timeout := angreal.timeoutMs.get (← getOptions)
+  let request := message.compress ++ "\n"
+  if request.utf8ByteSize > maxFrame then throwError "angreal: request exceeds 1 MiB"
+  let start ← IO.monoMsNow
+  let task ← IO.asTask (prio := .dedicated) do
+    child.stdin.putStr request
+    child.stdin.flush
+    readFrame child.stdout
+  repeat
+    Core.checkInterrupted
+    if ← IO.hasFinished task then
+      match task.get with
+      | .ok line =>
+        match Json.parse line with
+        | .ok message => return message
+        | .error _ => throwError "angreal: malformed JSON from oracle"
+      | .error error => throwError "angreal: oracle transport failed: {error}"
+    if (← IO.monoMsNow) - start >= timeout then
+      throwError "angreal: oracle timed out after {timeout} ms"
+    IO.sleep 5
+  unreachable!
+
+private def checked (result : Except String α) : CoreM α :=
+  match result with
+  | .ok value => pure value
+  | .error error => throwError "angreal: {error}"
+
+private def startSession (launch : Launch) : CoreM Session := do
+  let child ← try
+    IO.Process.spawn {
+      toStdioConfig := stdio
+      cmd := launch.command
+      args := launch.args
+      cwd := some launch.project
+      setsid := true }
+  catch error => throwError "angreal: could not start '{launch.command}': {error.toMessageData}"
+  let accepted ← IO.mkRef false
+  try
+    let hello ← exchange child (envelope "hello" "0")
+    let identity ← checked (parseHello hello launch.name)
+    let nextId ← IO.mkRef 1
+    accepted.set true
+    return ⟨launch, child, identity, nextId⟩
+  finally
+    unless ← accepted.get do terminate child
+
+structure Candidate where
+  value : Json
+  path : System.FilePath
+  key : Json
+  cached : Bool
+
+private def cacheKey (identity : OracleIdentity) (input : Json) : Json :=
+  Json.mkObj [("protocol", toJson protocol), ("kind", toJson idealMembership),
+    ("name", toJson identity.name), ("version", toJson identity.version), ("input", input)]
+
+private def readCache (path : System.FilePath) (key : Json) : IO (Option Json) := do
+  try
+    let handle ← IO.FS.Handle.mk path .read
+    let bytes ← handle.read (USize.ofNat (maxFrame * 2 + 1))
+    if bytes.size > maxFrame * 2 then return none
+    let some text := String.fromUTF8? bytes | return none
+    let .ok entry := Json.parse text | return none
+    let .ok storedKey := field entry "key" | return none
+    unless storedKey.compress == key.compress do return none
+    return (field entry "certificate").toOption
+  catch _ => return none
+
+/-- Write only after `linear_combination` accepts the certificate. A cache failure
+is not an oracle or proof failure. The full key is checked on every read. -/
+def cacheAccepted (candidate : Candidate) : IO Unit := do
+  if candidate.cached then return
+  let some directory := candidate.path.parent | return
+  let temporary := directory / s!"tmp-{← IO.monoNanosNow}"
+  try
+    IO.FS.createDirAll directory
+    IO.FS.writeFile temporary (Json.mkObj [("key", candidate.key),
+      ("certificate", candidate.value)]).compress
+    IO.FS.rename temporary candidate.path
+  catch _ =>
+    try IO.FS.removeFile temporary catch _ => pure ()
+
+/-- Serialize exchanges so concurrent elaborators cannot consume another tactic's
+response. A separate child is retained for each configured backend. -/
+def requestCertificate (input : Json) (variables hypotheses : Nat) : CoreM Candidate := do
+  let launch ← configuration
+  repeat
+    Core.checkInterrupted
+    let result ← sessions.tryAtomically (m := CoreM) do
+      let previous ← get
+      let session ← match previous.find? (·.launch == launch) with
+        | some live =>
+          if (← live.child.tryWait).isNone then pure live else startSession launch
+        | none => startSession launch
+      set (session :: previous.filter (·.launch != launch))
+      let key := cacheKey session.identity input
+      let path := launch.project / ".lake" / "angreal" / s!"{hash key.compress}.json"
+      if let some value ← readCache path key then
+        if (parseCertificate variables hypotheses value).isOk then
+          return .ok ⟨value, path, key, true⟩
+      let id ← session.nextId.modifyGet fun n => (toString n, n + 1)
+      let correlated ← IO.mkRef false
+      let answer ← try
+        let message ← exchange session.child <| envelope "request" id
+          [("kind", toJson idealMembership), ("input", input)]
+        let answer ← checked (parseAnswer message id)
+        if let .certificate value := answer then
+          discard <| checked (parseCertificate variables hypotheses value)
+        correlated.set true
+        pure answer
+      finally
+        -- Lean cancellation bypasses `catch`, but must still reset the stream.
+        unless ← correlated.get do
+          set (previous.filter (·.launch != launch))
+          terminate session.child
+      match answer with
+      | .certificate value => return .ok ⟨value, path, key, false⟩
+      | .rejected reason => return .error reason
+    match result with
+    | some answer => return ← checked answer
+    | none => IO.sleep 5
+  unreachable!
+
+end Angreal
