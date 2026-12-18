@@ -1,0 +1,7 @@
+lake := env_var_or_default("HOME", "") + "/.elan/bin/lake"
+
+build:
+    env LEAN_NUM_THREADS=1 nice -n 10 {{lake}} build
+
+test: build
+    env LEAN_NUM_THREADS=1 nice -n 10 {{lake}} env lean Tests/Angreal.lean

@@ -74,7 +74,12 @@ A request that did not find a certificate returns `status: "not_found"` and
 may include `message`. An oracle error returns `status: "error"` and
 `error: {"code": "invalid_input", "message": "..."}` (other codes include
 `unsupported`, `resource_limit`, and `internal`). Both use `type: "response"`
-and echo `kind`; neither carries a certificate. A failed hello may return
+and echo `kind`; neither carries a certificate. A malformed payload in a valid
+request envelope may receive a correlated error without closing the session.
+If a frame or its envelope cannot be read reliably, the oracle must close the
+session; it may first send a best-effort error diagnostic. Use an empty `id`
+or `kind` where the field cannot be recovered. Such a diagnostic is not a
+correlated response and the client must discard the connection. A failed hello may return
 `type: "hello_result"` with the same `error` shape instead of `oracle`.
 `not_found` does not certify non-membership. Error text is diagnostic, not code.
 
