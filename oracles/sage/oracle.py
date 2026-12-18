@@ -218,6 +218,14 @@ class SageWorker:
             baseline = 0.0
         else:
             baseline = self.cpu_seconds()
+        def check_limits():
+            if time.monotonic() - started >= wall:
+                raise ResourceLimit(f"wall deadline exceeded ({wall:g} s)")
+            if self.cpu_seconds() - baseline >= cpu:
+                raise ResourceLimit(f"CPU deadline exceeded ({cpu} s)")
+            if self.monitor.memory_info().rss > memory:
+                raise ResourceLimit(f"worker RSS exceeded {memory // 1024**2} MiB")
+
         source, sink = self.process.stdout.fileno(), self.process.stdin.fileno()
         client = sys.stdin.fileno()
         os.set_blocking(sink, False)
@@ -228,12 +236,7 @@ class SageWorker:
         pending = memoryview(frame)
         response = bytearray()
         while True:
-            if time.monotonic() - started >= wall:
-                raise ResourceLimit(f"wall deadline exceeded ({wall:g} s)")
-            if self.cpu_seconds() - baseline >= cpu:
-                raise ResourceLimit(f"CPU deadline exceeded ({cpu} s)")
-            if self.monitor.memory_info().rss > memory:
-                raise ResourceLimit(f"worker RSS exceeded {memory // 1024**2} MiB")
+            check_limits()
             events = poller.poll(20)
             if any(fd == client for fd, _ in events):
                 raise ClientClosed
@@ -255,6 +258,7 @@ class SageWorker:
                     if b"\n" in data:
                         if not response.endswith(b"\n") or response.count(b"\n") != 1:
                             raise OSError("Sage worker did not return one bounded frame")
+                        check_limits()
                         return response
 
     def cpu_seconds(self):
@@ -284,6 +288,8 @@ def session(output, cleanup):
             return
         if solver is None and request.get("type") == "hello":
             if not safe_correlation(identifier):
+                reply(output, "hello_result", "", error={
+                    "code": "resource_limit", "message": "id is too large to echo"})
                 return
             try:
                 caps = limits()
@@ -303,6 +309,7 @@ def session(output, cleanup):
             return
         kind = request["kind"]
         if not safe_correlation(identifier, kind):
+            error(output, "", "", "resource_limit", "id or kind is too large to echo")
             return
         if kind != KIND:
             error(output, identifier, kind, "unsupported", "unknown certificate kind")

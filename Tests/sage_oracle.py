@@ -158,16 +158,30 @@ try:
 finally:
     stop(oracle)
 
-# Use escaped-output expansion to force an echo larger than one frame even
-# though the input frame fits. Malformed JSON and oversized echoes are clean EOF.
+# Malformed JSON is a clean protocol failure, not a Python traceback.
 for malformed in [b"[" * 300_000 + b"]" * 300_000 + b"\n",
                   *(b'{"protocol":"angreal/0","type":"hello","id":"0","extra":' +
-                    constant + b'}\n' for constant in (b"NaN", b"Infinity", b"-Infinity")),
-                  json.dumps({**HELLO, "id": "é" * 265_000}, ensure_ascii=False).encode() + b"\n"]:
+                    constant + b'}\n' for constant in (b"NaN", b"Infinity", b"-Infinity"))]:
     oracle = start()
     try:
         stdout, stderr = oracle.communicate(malformed, timeout=10)
         assert oracle.returncode == 0 and not stdout and not stderr, (oracle.returncode, stderr)
+    finally:
+        stop(oracle)
+
+# Escaped-output expansion can make an echo too large even when the input
+# fits in one frame. Both handshake and request diagnostics must stay bounded.
+for message in (HELLO, EASY):
+    oracle = start()
+    try:
+        if message is EASY:
+            hello(oracle)
+        send(oracle, {**message, "id": "é" * 265_000})
+        answer = receive(oracle)
+        assert answer["id"] == "" and answer["error"]["code"] == "resource_limit", answer
+        if message is EASY:
+            assert answer["kind"] == ""
+        assert oracle.wait(timeout=5) == 0 and not oracle.stderr.read()
     finally:
         stop(oracle)
 
