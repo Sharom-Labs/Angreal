@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Default to `verin-oracle` on PATH. Set `angreal.oracle "sage"` to keep
+  using the bundled Sage adapter.
+- `angreal` also finds and checks quotients for divisibility and Bézout
+  coefficients for `IsCoprime`, using the same `angreal/0` certificate.
+
 ## 0.1.0
 
 - `angreal` and `angreal only [...]` ask a local SageMath or Verin oracle for

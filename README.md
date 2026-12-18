@@ -10,16 +10,20 @@ it. A certificate copied into a finished proof does not need the oracle.
 import Angreal
 import Mathlib.Algebra.Field.Rat
 
-set_option angreal.oracle "sage"
-
 example (x : ℚ) (h : x = 0) : x ^ 2 = 0 := by
   angreal only [h]
+
+example {R : Type*} [CommRing R] (x : R) : x - 1 ∣ x^3 - 1 := by angreal
+example {R : Type*} [CommRing R] (x : R) : IsCoprime x (x^2 + 1) := by angreal
 ```
 
-This closes the goal and suggests `linear_combination (x) * h`. Apply that
+The first example closes the goal and suggests `linear_combination (x) * h`. Apply that
 suggestion to make the proof independent of Angreal's oracle. Plain `angreal`
 uses the local equality hypotheses of the goal's ring type; `only [...]`
-selects hypotheses or other equality proofs explicitly.
+selects hypotheses or other equality proofs explicitly. For divisibility,
+Angreal finds a quotient; for `IsCoprime`, it finds Bézout coefficients.
+For example, the last proof can be replaced by
+`(refine ⟨-1 * x, 1, ?_⟩; symm; linear_combination)`.
 
 The v0 backend contract is [Angreal protocol v0](docs/design/protocol.md).
 It searches for ideal membership over the rationals and checks the resulting
@@ -38,21 +42,29 @@ lake exe cache get
 lake build
 ```
 
-For the default oracle, install [SageMath](https://www.sagemath.org/)
-using its installer or your package manager. Make sure `sage` is on the
-`PATH` of Lake and your editor (try `sage --version`). The bundled oracle
-runs with `sage -python` and uses SageMath's `psutil` dependency to monitor
-memory. It starts only when a tactic needs an uncached certificate. With
-SageMath and `just` installed, run `just test` for the integration tests.
+[Verin](docs/verin.md) is the default and reference oracle. Install its
+`verin-oracle` executable on the PATH seen by Lake and your editor. For
+example, from the root of a Verin checkout with Rust installed:
 
-For a different backend, install an executable that speaks the Angreal
-protocol over standard input/output. Set the name it advertises in the
-handshake and its executable path (not a shell command):
+```sh
+cargo install --path crates/oracle --bin verin-oracle
+```
+
+Make sure Cargo's bin directory is on PATH. No Lean option is needed.
+Run `just test-verin` in Angreal for an uncached integration check.
+
+To use [SageMath](https://www.sagemath.org/) instead, put `sage` on PATH and
+select the bundled adapter:
 
 ```lean
-set_option angreal.oracle "verin"
-set_option angreal.oracleCommand "/absolute/path/to/verin-oracle"
+set_option angreal.oracle "sage"
 ```
+
+It runs with `sage -python` and uses SageMath's `psutil` dependency to monitor
+memory. `just test` requires both oracles. There is no automatic fallback.
+For another backend, set `angreal.oracle` to its handshake name and
+`angreal.oracleCommand` to its executable (not a shell command). An explicit
+command also overrides discovery for either built-in choice.
 
 Lean reuses the protocol session until it fails, the configuration changes,
 or the session ends. `angreal.handshakeTimeoutMs` bounds startup and the
