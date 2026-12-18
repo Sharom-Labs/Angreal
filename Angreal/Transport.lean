@@ -18,6 +18,9 @@ register_option angreal.oracleCommand : String := {
 register_option angreal.timeoutMs : Nat := {
   defValue := 10000
   descr := "Deadline in milliseconds for each Angreal handshake and request" }
+register_option angreal.cache : Bool := {
+  defValue := true
+  descr := "Read and write checked certificates in the project cache" }
 register_option angreal.httpUrl : String := {
   defValue := ""
   descr := "HTTP endpoint for Angreal (v0 client does not implement HTTP)" }
@@ -41,7 +44,7 @@ private structure Session where
   identity : OracleIdentity
   nextId : IO.Ref Nat
 
-private initialize sessions : Std.Mutex (List Session) ← Std.Mutex.new []
+private initialize activeSession : Std.Mutex (Option Session) ← Std.Mutex.new none
 
 private def configuration : CoreM Launch := do
   let options ← getOptions
@@ -54,7 +57,10 @@ private def configuration : CoreM Launch := do
   let command := angreal.oracleCommand.get options
   if !command.isEmpty then return ⟨name, command, #[], project⟩
   if name == "sage" then
-    return ⟨name, "/usr/local/bin/sage", #["-python", (project / "oracles/sage/oracle.py").toString], project⟩
+    let bundled := project / "oracles/sage/oracle.py"
+    let script ← if ← bundled.pathExists then pure bundled
+      else pure (project / ".lake/packages/angreal/oracles/sage/oracle.py")
+    return ⟨name, "/usr/local/bin/sage", #["-python", script.toString], project⟩
   throwError "angreal: set angreal.oracleCommand to the executable for '{name}'"
 
 private def readFrame (handle : IO.FS.Handle) : IO String := do
@@ -75,8 +81,11 @@ private def terminate (child : Child) : BaseIO Unit := do
       if !System.Platform.isWindows then
         -- The child has its own process group. SIGKILL also stops a backend
         -- that ignores SIGTERM, and closes pipes held by its workers.
-        let killed ← IO.Process.output { cmd := "/bin/kill", args := #["-KILL", "--", s!"-{child.pid}"] }
-        if killed.exitCode != 0 then child.kill
+        let killed ← try
+          let result ← IO.Process.output { cmd := "/bin/kill", args := #["-KILL", "--", s!"-{child.pid}"] }
+          pure (result.exitCode == 0)
+        catch _ => pure false
+        unless killed do child.kill
       else
         child.kill
     discard child.wait
@@ -132,7 +141,7 @@ structure Candidate where
   value : Json
   path : System.FilePath
   key : Json
-  cached : Bool
+  writeCache : Bool
 
 private def cacheKey (identity : OracleIdentity) (input : Json) : Json :=
   Json.mkObj [("protocol", toJson protocol), ("kind", toJson idealMembership),
@@ -153,7 +162,7 @@ private def readCache (path : System.FilePath) (key : Json) : IO (Option Json) :
 /-- Write only after `linear_combination` accepts the certificate. A cache failure
 is not an oracle or proof failure. The full key is checked on every read. -/
 def cacheAccepted (candidate : Candidate) : IO Unit := do
-  if candidate.cached then return
+  unless candidate.writeCache do return
   let some directory := candidate.path.parent | return
   let temporary := directory / s!"tmp-{← IO.monoNanosNow}"
   try
@@ -165,23 +174,29 @@ def cacheAccepted (candidate : Candidate) : IO Unit := do
     try IO.FS.removeFile temporary catch _ => pure ()
 
 /-- Serialize exchanges so concurrent elaborators cannot consume another tactic's
-response. A separate child is retained for each configured backend. -/
+response. Switching configuration retires the previous child. -/
 def requestCertificate (input : Json) (variables hypotheses : Nat) : CoreM Candidate := do
   let launch ← configuration
+  let useCache := angreal.cache.get (← getOptions)
   repeat
     Core.checkInterrupted
-    let result ← sessions.tryAtomically (m := CoreM) do
+    let result ← activeSession.tryAtomically (m := CoreM) do
       let previous ← get
-      let session ← match previous.find? (·.launch == launch) with
+      let session ← match previous with
         | some live =>
-          if (← live.child.tryWait).isNone then pure live else startSession launch
+          if live.launch == launch && (← live.child.tryWait).isNone then pure live
+          else
+            set (none : Option Session)
+            terminate live.child
+            startSession launch
         | none => startSession launch
-      set (session :: previous.filter (·.launch != launch))
+      set (some session)
       let key := cacheKey session.identity input
       let path := launch.project / ".lake" / "angreal" / s!"{hash key.compress}.json"
-      if let some value ← readCache path key then
-        if (parseCertificate variables hypotheses value).isOk then
-          return .ok ⟨value, path, key, true⟩
+      if useCache then
+        if let some value ← readCache path key then
+          if (parseCertificate variables hypotheses value).isOk then
+            return .ok ⟨value, path, key, false⟩
       let id ← session.nextId.modifyGet fun n => (toString n, n + 1)
       let correlated ← IO.mkRef false
       let answer ← try
@@ -195,10 +210,10 @@ def requestCertificate (input : Json) (variables hypotheses : Nat) : CoreM Candi
       finally
         -- Lean cancellation bypasses `catch`, but must still reset the stream.
         unless ← correlated.get do
-          set (previous.filter (·.launch != launch))
+          set (none : Option Session)
           terminate session.child
       match answer with
-      | .certificate value => return .ok ⟨value, path, key, false⟩
+      | .certificate value => return .ok ⟨value, path, key, useCache⟩
       | .rejected reason => return .error reason
     match result with
     | some answer => return ← checked answer

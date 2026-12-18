@@ -5,3 +5,6 @@ build:
 
 test: build
     env LEAN_NUM_THREADS=1 nice -n 10 {{lake}} env lean Tests/Angreal.lean
+    env LEAN_NUM_THREADS=1 nice -n 10 {{lake}} env lean Tests/Polyrith.lean
+    env LEAN_NUM_THREADS=1 nice -n 10 {{lake}} env lean Tests/Failures.lean
+    env LEAN_NUM_THREADS=1 nice -n 10 {{lake}} env python3 Tests/cache.py

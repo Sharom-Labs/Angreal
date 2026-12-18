@@ -2,6 +2,7 @@ module
 
 public meta import Angreal.Transport
 public import Mathlib.Tactic.LinearCombination
+public import Mathlib.Tactic.NormNum.OfScientific
 public meta import Mathlib.Tactic.Ring.Basic
 public meta import Lean.Meta.Tactic.TryThis
 
