@@ -32,6 +32,12 @@ def checkOptions (opts : Options) : Options :=
 private def failure (id : Json) (text : String) : Json :=
   Json.mkObj [("id", id), ("ok", toJson false), ("failures", Json.arr #[Json.str text])]
 
+/-- A refusal because this worker's base does not fit the request; the
+supervisor answers it by starting a new worker. -/
+private def reload (id : Json) (text : String) : Json :=
+  Json.mkObj [("id", id), ("ok", toJson false), ("reload", toJson true),
+              ("failures", Json.arr #[Json.str text])]
+
 /-- Handles one request line, loading the base on the first. -/
 def handle (opts : Options) (base? : IO.Ref (Option Base)) (line : String) : IO Json := do
   let req ← match Json.parse line with
@@ -47,7 +53,9 @@ def handle (opts : Options) (base? : IO.Ref (Option Base)) (line : String) : IO 
     let base ← match ← base?.get with
       | some base =>
         if base.key != key then
-          return failure id "the header differs from the one this worker imported"
+          return reload id "the header differs from the one this worker imported"
+        if let some path ← base.changedImport? then
+          return reload id s!"an imported file changed since it was imported: {path}"
         pure base
       | none =>
         let base ← load p opts

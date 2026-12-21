@@ -19,6 +19,8 @@ structure Base where
   /-- Messages from importing (an import error, deprecations). -/
   messages : List Message
   importMs : Nat
+  /-- Every imported file with its modification time and size at import. -/
+  stamps : Array (System.FilePath × IO.FS.SystemTime × UInt64)
 
 /-- The main module name of checked files. -/
 def mainModule : Name := `AngrealCheck.Request
@@ -30,8 +32,22 @@ def load (p : Parsed) (opts : Options) : IO Base := do
   let (env, log) ← processHeader p.header opts {} p.inputCtx
     (leakEnv := true) (mainModule := mainModule)
   let importMs := (← IO.monoMsNow) - start
+  let stamps ← env.header.regions.mapM fun r => do
+    let m ← r.filePath.metadata
+    return (r.filePath, m.modified, m.byteSize)
   return { key := headerKey p.header, env, opts,
-           messages := log.reported.toList ++ log.unreported.toList, importMs }
+           messages := log.reported.toList ++ log.unreported.toList, importMs, stamps }
+
+/-- An imported file that changed on disk since the base was imported (a
+rebuilt module), if any: the base no longer matches what `lean` would load. -/
+def Base.changedImport? (base : Base) : IO (Option System.FilePath) := do
+  for (path, modified, size) in base.stamps do
+    let same ← try
+        let m ← path.metadata
+        pure (m.modified == modified && m.byteSize == size)
+      catch _ => pure false
+    unless same do return some path
+  return none
 
 /-- The axioms Lean accepts without comment. -/
 def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]

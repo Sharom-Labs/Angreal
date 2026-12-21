@@ -7,8 +7,11 @@ library). Every request either must be accepted or must fail; nothing is
 accepted by default.
 """
 import json
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 
 CHECKER = sys.argv[1]
 
@@ -59,8 +62,20 @@ CASES = [
 
 
 def main() -> int:
+    # A module of our own, to rebuild under a running worker.
+    scratch = tempfile.mkdtemp(prefix="angreal-check-test-")
+
+    def build_mine(value):
+        with open(os.path.join(scratch, "Mine.lean"), "w") as f:
+            f.write(f"def mineValue : Nat := {value}\n")
+        subprocess.run(["lean", "-R", scratch, "-o", os.path.join(scratch, "Mine.olean"),
+                        os.path.join(scratch, "Mine.lean")], check=True)
+
+    build_mine(1)
+    env = dict(os.environ)
+    env["LEAN_PATH"] = os.pathsep.join(filter(None, [scratch, env.get("LEAN_PATH")]))
     proc = subprocess.Popen([CHECKER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            text=True, encoding="utf-8")
+                            text=True, encoding="utf-8", env=env)
 
     def ask(request):
         proc.stdin.write(json.dumps(request) + "\n")
@@ -105,9 +120,22 @@ def main() -> int:
     print(("pass  " if ok else "FAIL  ") + f" malformed request: {r.get('failures')}")
     failed += not ok
 
+    # A rebuilt import is a different environment: never check against the old one.
+    mine = "import Mine\ntheorem m1 : mineValue = 1 := rfl"
+    first = ask({"id": "mine", "text": mine})
+    again = ask({"id": "mine", "text": mine})
+    build_mine(2)
+    rebuilt = ask({"id": "mine", "text": mine})
+    ok = (first.get("ok") is True and "import_ms" in first and "import_ms" not in again
+          and rebuilt.get("ok") is False and "import_ms" in rebuilt)
+    print(("pass  " if ok else "FAIL  ") + f" rebuilt import: {rebuilt.get('failures')}")
+    failed += not ok
+    checks = 5
+
     proc.stdin.close()
     proc.wait(timeout=30)
-    print(f"{len(CASES) + 4 - failed} passed, {failed} failed")
+    shutil.rmtree(scratch, ignore_errors=True)
+    print(f"{len(CASES) + checks - failed} passed, {failed} failed")
     return 1 if failed else 0
 
 

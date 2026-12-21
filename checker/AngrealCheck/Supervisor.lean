@@ -64,8 +64,8 @@ private def exchange (w : Worker) (line : String) (ms : Nat) : IO (Option String
   | .inr () => return .inr ()
 
 /-- Answers one request line, starting or replacing the worker as needed. -/
-private def route (workerArgs : Array String) (worker? : IO.Ref (Option Worker))
-    (line : String) : IO Json := do
+private partial def route (workerArgs : Array String) (worker? : IO.Ref (Option Worker))
+    (line : String) (retried := false) : IO Json := do
   let req ← match Json.parse line with
     | .ok req => pure req
     | .error e => return failure Json.null s!"malformed request: {e}"
@@ -88,7 +88,15 @@ private def route (workerArgs : Array String) (worker? : IO.Ref (Option Worker))
   match ← exchange w line ms with
   | .inl (some text) =>
     match Json.parse text with
-    | .ok json => return json
+    | .ok json =>
+      -- The worker's base no longer fits (an imported file was rebuilt):
+      -- check the request once more in a new worker.
+      if (json.getObjValAs? Bool "reload").toOption == some true then
+        stop w
+        worker?.set none
+        if retried then return json
+        return ← route workerArgs worker? line (retried := true)
+      return json
     | .error e => discard s!"unreadable worker response: {e}"
   | .inl none => discard "the worker exited without answering"
   | .inr () => discard s!"time limit of {ms} ms exceeded"
