@@ -19,7 +19,8 @@ structure Base where
   /-- Messages from importing (an import error, deprecations). -/
   messages : List Message
   importMs : Nat
-  /-- Every imported file with its modification time and size at import. -/
+  /-- Every imported file outside the toolchain, with its modification time
+  and size at import. -/
   stamps : Array (System.FilePath × IO.FS.SystemTime × UInt64)
 
 /-- The main module name of checked files. -/
@@ -32,9 +33,12 @@ def load (p : Parsed) (opts : Options) : IO Base := do
   let (env, log) ← processHeader p.header opts {} p.inputCtx
     (leakEnv := true) (mainModule := mainModule)
   let importMs := (← IO.monoMsNow) - start
-  let stamps ← env.header.regions.mapM fun r => do
+  -- The toolchain's own files do not change under a fixed version.
+  let toolchain := (← findSysroot).toString
+  let stamps ← env.header.regions.filterMapM fun r => do
+    if r.filePath.toString.startsWith toolchain then return none
     let m ← r.filePath.metadata
-    return (r.filePath, m.modified, m.byteSize)
+    return some (r.filePath, m.modified, m.byteSize)
   return { key := headerKey p.header, env, opts,
            messages := log.reported.toList ++ log.unreported.toList, importMs, stamps }
 

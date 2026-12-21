@@ -54,15 +54,18 @@ def handle (opts : Options) (base? : IO.Ref (Option Base)) (line : String) : IO 
       | some base =>
         if base.key != key then
           return reload id "the header differs from the one this worker imported"
-        if let some path ← base.changedImport? then
-          return reload id s!"an imported file changed since it was imported: {path}"
         pure base
       | none =>
         let base ← load p opts
         base?.set base
         loaded := true
         pure base
+    -- Meanwhile, make sure no imported file was rebuilt, before or during
+    -- the check; if one was, this base no longer matches what `lean` loads.
+    let fresh ← IO.asTask base.changedImport?
     let outcome ← check base p
+    if let .ok (some path) := fresh.get then
+      return reload id s!"an imported file changed since it was imported: {path}"
     let total := (← IO.monoMsNow) - start
     let mut fields := [("id", id)] ++ (← outcome.fields) ++ [("total_ms", toJson total)]
     if loaded then
