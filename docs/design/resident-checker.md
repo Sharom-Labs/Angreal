@@ -115,6 +115,39 @@ rejection, a new axiom, `X uses [sorryAx]`, a time limit, a crashed worker).
 (private names of a `module` file without their mangling). `import_ms` is
 present only when the request started a worker.
 
+### Expected statements (proposed 2026-12-21, not approved)
+
+```json
+{"id": "3", "path": "/abs/Cert.lean",
+ "expect": [{"name": "cert_power", "type": "∀ t : ℝ, HasDerivAt (fun x : ℝ => x ^ 4 / 4) (t ^ 3) t"}]}
+```
+
+Each `expect` entry names a theorem the file must add and gives its type as
+Lean source. The request is `ok` only if, for every entry, the file added a
+theorem of that name (as written, so a private theorem of a `module` file
+counts) and the kernel accepts it as a proof of that type. Otherwise
+`failures` says which entry failed and why: not added (including a theorem
+that was only imported), not a theorem (a `def`, say), the type does not
+parse or elaborate, or the kernel's type mismatch.
+
+- **Where the type is elaborated:** in the base environment, the imports of
+  the request's header and nothing the file declares, with the checker's
+  `-D` options. So the file cannot change what the expected type means: not
+  with its own constants, notation, instances, `open`s or options. Names
+  must be written in full, or opened inside the type (`open Real in ...`).
+  Universe metavariables (`Sort _`) become universe parameters, given in
+  order of appearance to the theorem.
+- **How the types are compared:** definitional equality, decided by the
+  kernel. The checker adds a theorem whose type is the expected type and
+  whose value is the file's theorem to the kernel environment that the
+  file's constants were replayed onto. The kernel accepts it exactly when
+  the two types are definitionally equal, which is the same check Lean makes
+  whenever one is used as a proof of the other, so it is sound: the file's
+  theorem then proves the expected statement itself. The elaborator's
+  `isDefEq` is not trusted for this, and syntactic equality would reject
+  sound proofs over harmless differences (a beta-redex, an `id`, how
+  instances were found) without adding any safety.
+
 ## Measurements (2026-12-21)
 
 Four module-form OSR certificates (ArctanTwoStep, Power, ScaledPower, SinLog),
@@ -143,12 +176,12 @@ end to end.
   can. Kernel replay and the axiom audit keep leaked state from turning
   into an accepted false proof; they do not make the worker a sandbox.
 - `#exit` ends elaboration; text after it is not checked. A caller that
-  expects particular theorems must look for them in `declarations`, and
-  should check their statements by its own means (a theorem with the right
-  name may state something else).
+  expects particular theorems should name them in `expect`.
 - Rebuild detection compares sizes and modification times, not contents.
 - A worker holds about 3 GB for as long as it lives; one header at a time.
 - The supervisor's time limit covers the import, so a first request needs a
   generous one.
-- No statement check: Verin would want to send the statements it expects
-  and have the checker confirm that the named theorems state exactly them.
+- A definitional-equality check can be slow when the two types differ only
+  after much unfolding (real-number numerals, say); the request's time limit
+  bounds it. Callers should send the statement in the form the certificate
+  states it.

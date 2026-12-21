@@ -19,7 +19,7 @@ PLAIN = ""  # no header: imports Init
 LEAN = "import Lean\n"
 MODULE = "module\n\n"
 
-# (name, header, body, expected ok)
+# (name, header, body, expected ok[, expect])
 CASES = [
     # Isolation: A defines foo; B cannot see it; A again does not clash.
     ("define foo", PLAIN, "theorem foo : 1 + 1 = 2 := rfl", True),
@@ -56,6 +56,39 @@ CASES = [
     # A private axiom whose written name is a standard axiom's.
     ("module private propext", MODULE,
      "axiom propext : False\ntheorem pp : False := propext", False),
+    # Expected statements (`expect`): the kernel must accept the named theorem
+    # as a proof of the expected type, elaborated without the file.
+    ("expect: exact", PLAIN, "theorem e1 : ∀ n : Nat, n + 0 = n := fun n => rfl", True,
+     [{"name": "e1", "type": "∀ n : Nat, n + 0 = n"}]),
+    ("expect: definitionally equal", PLAIN, "theorem e2 : (fun n : Nat => n + 0 = n) 3 := rfl", True,
+     [{"name": "e2", "type": "3 + 0 = 3"}]),
+    ("expect: universe polymorphic", PLAIN, "theorem e3.{u} (α : Sort u) (a : α) : a = a := rfl", True,
+     [{"name": "e3", "type": "∀ (α : Sort _) (a : α), a = a"}]),
+    ("expect: private module theorem", MODULE, "theorem e4 : True := trivial", True,
+     [{"name": "e4", "type": "True"}]),
+    ("expect: weaker statement", PLAIN, "theorem e5 : 0 + 0 = 0 := rfl", False,
+     [{"name": "e5", "type": "∀ n : Nat, n + 0 = n"}]),
+    ("expect: right statement, other name", PLAIN,
+     "theorem other : ∀ n : Nat, n + 0 = n := fun n => rfl", False,
+     [{"name": "e6", "type": "∀ n : Nat, n + 0 = n"}]),
+    ("expect: only a def", PLAIN, "def e7 : ∀ n : Nat, n + 0 = n := fun n => rfl", False,
+     [{"name": "e7", "type": "∀ n : Nat, n + 0 = n"}]),
+    ("expect: an imported theorem is not added", PLAIN, "", False,
+     [{"name": "Nat.add_zero", "type": "∀ n : Nat, n + 0 = n"}]),
+    ("expect: the file cannot define the expected type", PLAIN,
+     "def MyClaim : Prop := True\ntheorem e8 : MyClaim := trivial", False,
+     [{"name": "e8", "type": "MyClaim"}]),
+    ("expect: the file cannot change instances", PLAIN,
+     "instance (priority := high) weird : Add Nat := ⟨fun _ _ => 0⟩\n"
+     "theorem e9 : (1 : Nat) + 1 = 0 := rfl", False,
+     [{"name": "e9", "type": "(1 : Nat) + 1 = 0"}]),
+    ("expect: one of two fails", PLAIN,
+     "theorem e10 : True := trivial\ntheorem e11 : 1 = 1 := rfl", False,
+     [{"name": "e10", "type": "True"}, {"name": "e11", "type": "2 = 2"}]),
+    ("expect: type does not parse", PLAIN, "theorem e12 : True := trivial", False,
+     [{"name": "e12", "type": "∀ ∀"}]),
+    ("expect: malformed", PLAIN, "theorem e13 : True := trivial", False,
+     [{"name": "e13"}]),
     # Printing does not corrupt the protocol.
     ("printing", PLAIN, '#eval IO.println "hello"\ntheorem p : True := trivial', True),
 ]
@@ -84,8 +117,11 @@ def main() -> int:
 
     failed = 0
     previous_header = None
-    for i, (name, header, body, expected) in enumerate(CASES):
-        r = ask({"id": str(i), "text": header + body})
+    for i, (name, header, body, expected, *expect) in enumerate(CASES):
+        request = {"id": str(i), "text": header + body}
+        if expect:
+            request["expect"] = expect[0]
+        r = ask(request)
         reloaded = "import_ms" in r
         problems = []
         if r.get("id") != str(i):

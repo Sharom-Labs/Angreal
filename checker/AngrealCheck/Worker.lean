@@ -1,4 +1,4 @@
-import AngrealCheck.Check
+import AngrealCheck.Expect
 
 /-! The worker: one imported environment, many checks.
 
@@ -47,6 +47,9 @@ def handle (opts : Options) (base? : IO.Ref (Option Base)) (line : String) : IO 
   try
     let start ← IO.monoMsNow
     let (text, fileName) ← requestText req
+    let expected ← match expectedOf req with
+      | .ok expected => pure expected
+      | .error e => return failure id s!"malformed request: {e}"
     let p ← parse text fileName
     let key := headerKey p.header
     let mut loaded := false
@@ -63,7 +66,7 @@ def handle (opts : Options) (base? : IO.Ref (Option Base)) (line : String) : IO 
     -- Meanwhile, make sure no imported file was rebuilt, before or during
     -- the check; if one was, this base no longer matches what `lean` loads.
     let fresh ← IO.asTask base.changedImport?
-    let outcome ← check base p
+    let outcome ← checkAllExpected base (← check base p) expected
     if let .ok (some path) := fresh.get then
       return reload id s!"an imported file changed since it was imported: {path}"
     let total := (← IO.monoMsNow) - start

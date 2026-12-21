@@ -100,6 +100,11 @@ structure Outcome where
   failures : Array String
   elaborateMs : Nat
   replayMs : Nat
+  /-- The constants the file added, by their real names. -/
+  added : Std.HashMap Name ConstantInfo := {}
+  /-- The base kernel environment with the added constants replayed onto it,
+  if the replay succeeded. -/
+  replayed? : Option Kernel.Environment := none
 
 def Outcome.fields (o : Outcome) : IO (List (String × Json)) := do
   let messages ← o.messages.mapM messageJson
@@ -133,10 +138,11 @@ def check (base : Base) (p : Parsed) : IO Outcome := do
     else
       added := added.insert n ci
   -- Independent kernel check of every added constant, in dependency order.
-  try
-    discard <| baseKernel.replay added
-  catch e =>
-    failures := failures.push s!"kernel replay failed: {e}"
+  let replayed? ← try
+      pure (some (← baseKernel.replay added))
+    catch e =>
+      failures := failures.push s!"kernel replay failed: {e}"
+      pure none
   let replayed ← IO.monoMsNow
   let names := added.toArray.map (·.1) |>.qsort Name.lt
   let mut declarations := #[]
@@ -157,6 +163,7 @@ def check (base : Base) (p : Parsed) : IO Outcome := do
       declarations := declarations.push
         (shown, isPrivateName n, kindOf ci, axioms.map privateToUserName)
   return { ok := failures.isEmpty, messages, declarations, failures,
-           elaborateMs := elaborated - start, replayMs := replayed - elaborated }
+           elaborateMs := elaborated - start, replayMs := replayed - elaborated,
+           added, replayed? }
 
 end AngrealCheck
