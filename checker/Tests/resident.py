@@ -50,6 +50,9 @@ CASES = [
     # The module system.
     ("module", MODULE, "public section\ntheorem m : True := trivial\nend", True),
     ("module sorry", MODULE, "public section\ntheorem ms : False := sorry\nend", False),
+    # A private axiom whose written name is a standard axiom's.
+    ("module private propext", MODULE,
+     "axiom propext : False\ntheorem pp : False := propext", False),
     # Printing does not corrupt the protocol.
     ("printing", PLAIN, '#eval IO.println "hello"\ntheorem p : True := trivial', True),
 ]

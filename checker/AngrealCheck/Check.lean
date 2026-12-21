@@ -73,8 +73,9 @@ def messageJson (m : Message) : IO Json := do
 structure Outcome where
   ok : Bool
   messages : List Message
-  /-- Declarations the file added (internal details left out), with their axioms. -/
-  declarations : Array (Name × String × Array Name)
+  /-- Declarations the file added (internal details left out): name as
+  written, whether it is private, kind, and axioms. -/
+  declarations : Array (Name × Bool × String × Array Name)
   /-- Why the file was not accepted, beyond its error messages. -/
   failures : Array String
   elaborateMs : Nat
@@ -82,8 +83,8 @@ structure Outcome where
 
 def Outcome.fields (o : Outcome) : IO (List (String × Json)) := do
   let messages ← o.messages.mapM messageJson
-  let decls := o.declarations.map fun (n, kind, axioms) => Json.mkObj [
-    ("name", toJson (toString n)), ("kind", toJson kind),
+  let decls := o.declarations.map fun (n, priv, kind, axioms) => Json.mkObj [
+    ("name", toJson (toString n)), ("private", toJson priv), ("kind", toJson kind),
     ("axioms", Json.arr (axioms.map fun a => toJson (toString a)))]
   return [("ok", toJson o.ok), ("messages", Json.arr messages.toArray),
           ("declarations", Json.arr decls), ("failures", Json.arr (o.failures.map Json.str)),
@@ -121,14 +122,20 @@ def check (base : Base) (p : Parsed) : IO Outcome := do
   let mut declarations := #[]
   for n in names do
     let ci := added[n]!
+    -- Names as written: in a `module` file, declarations are private unless
+    -- `public`, and private names carry the main module.
+    let shown := privateToUserName n
     if ci matches .axiomInfo _ then
-      failures := failures.push s!"declares the axiom {n}"
+      failures := failures.push s!"declares the axiom {shown}"
+    -- Judge by the real names (a private axiom may be written `propext`);
+    -- show the written ones.
     let axioms := axiomsOf env n
     let extra := axioms.filter (!standardAxioms.contains ·)
     unless extra.isEmpty do
-      failures := failures.push s!"{n} uses {extra.toList}"
-    unless n.isInternalDetail do
-      declarations := declarations.push (n, kindOf ci, axioms)
+      failures := failures.push s!"{shown} uses {extra.toList.map privateToUserName}"
+    unless shown.isInternalDetail do
+      declarations := declarations.push
+        (shown, isPrivateName n, kindOf ci, axioms.map privateToUserName)
   return { ok := failures.isEmpty, messages, declarations, failures,
            elaborateMs := elaborated - start, replayMs := replayed - elaborated }
 
