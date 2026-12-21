@@ -53,38 +53,102 @@ size of the REPL's frontend, so we write it and take no dependency:
 Lean 4.36 also ships `lean --incr-header-save FILE` / `--incr-load FILE`
 (marked experimental): a snapshot of the post-import state, loaded by mapping
 the saved regions instead of rebuilding the environment. It still costs one
-process per file, so it is a complement, not a replacement.
+process per file, so it would be a complement at best. Tried on
+`modmode/Power.lean`: the save stopped using CPU after about 10 s and had
+written nothing after 200 s, so it was killed and not pursued.
 
 ## Design
 
-One executable, `angreal-check`, in its own Lake package (`checker/`). It
-links only Lean core (with the interpreter, which runs Mathlib's
-initializers), never Mathlib, so building it builds nothing of Mathlib. It
-finds `.olean` files through `LEAN_PATH`, so run it under the target
-project's `lake env`.
+One executable in its own Lake package, `checker/` (working name
+`angreal-check`, not yet approved). It links only Lean core, with the
+interpreter that runs Mathlib's initializers, so building it builds nothing
+of Mathlib. It finds `.olean` files through `LEAN_PATH`: run it under the
+target project's `lake env`, or with that project's `LEAN_PATH`.
+`-D name=value` options apply to every check, as with `lean -D`.
 
 - **Supervisor** (default mode): reads requests, parses each header (cheap,
-  no environment), and forwards the request to a worker for that header. A
-  different header replaces the worker with a fresh process: imported
-  regions cannot be freed safely in-process, and a second import of the same
-  modules is read into memory instead of mapped. The supervisor also kills a
-  worker that exceeds the request's time limit or crashes, and answers with a
-  failure; the next request starts a new worker.
-- **Worker** (`--worker`): holds one base environment, checks requests as
-  above, one at a time, and refuses a request with a different header.
+  no environment), and forwards the request to the worker for that header.
+  A different header replaces the worker with a fresh process: imported
+  regions cannot be freed safely inside a process, and a second import of
+  the same modules is read into memory instead of mapped. The supervisor
+  kills a worker that exceeds the request's time limit, exits, or answers
+  garbage, and answers with a failure; the next request starts a new worker.
+- **Worker** (`--worker`): imports on its first request and checks one
+  request at a time against that base. Alongside each check it compares
+  every imported file outside the toolchain (about 44,000 for Mathlib plus
+  OSR) with its size and modification time at import; if one was rebuilt, it
+  refuses and the supervisor checks the request again in a new worker. The
+  worker's standard output carries only marked response lines; Lean code
+  that prints is passed to standard error.
 
 A request is **ok** only if: no error message; kernel replay of every new
-constant succeeds; no new `axiom`; and every new declaration's axioms are
-among `propext`, `Classical.choice` and `Quot.sound`. So `sorry` (`sorryAx`)
-and `native_decide` (`Lean.ofReduceBool`, `Lean.trustCompiler`) fail.
+constant succeeds and no new constant replaces an existing one; no new
+`axiom`; and every new declaration's axioms are among `propext`,
+`Classical.choice` and `Quot.sound`. So `sorry` (`sorryAx`) fails, and so
+does `native_decide`, which on 4.36 adds an auxiliary axiom
+(`n._native.native_decide.ax_1`) per use.
+
+## Proposed interface (not approved)
+
+One JSON object per line on standard input; one per line on standard output,
+in order.
+
+```json
+{"id": "1", "path": "/abs/File.lean"}
+{"id": "2", "text": "module\n\nimport OSR.Integration\n...", "path": "Cert.lean", "timeout_ms": 60000}
+```
+
+`text` is a whole Lean file, header included; without it, the file at
+`path` is read. `path` names the file in messages. `id` is echoed.
+`timeout_ms` (default 600,000) covers the import if one is needed.
+
+```json
+{"id": "1", "ok": true, "failures": [],
+ "messages": [{"severity": "warning", "line": 3, "column": 0, "end_line": 3, "end_column": 7, "text": "..."}],
+ "declarations": [{"name": "cert_power", "private": true, "kind": "theorem", "axioms": ["propext", "Classical.choice", "Quot.sound"]}],
+ "elaborate_ms": 270, "replay_ms": 70, "total_ms": 350, "import_ms": 6040}
+```
+
+`failures` gives the reasons for `ok: false` beyond the messages (a kernel
+rejection, a new axiom, `X uses [sorryAx]`, a time limit, a crashed worker).
+`declarations` leaves out internal details and gives names as written
+(private names of a `module` file without their mangling). `import_ms` is
+present only when the request started a worker.
+
+## Measurements (2026-12-21)
+
+Four module-form certificates from `osr-certbench/CertBench/modmode`,
+`LEAN_NUM_THREADS=4`, on the shared 8-core machine at load 6–7, warm file
+cache. Plain `lean` is the fastest of two runs. "First" is the request that
+started the worker (import plus check); "steady" is the median of 5–10 more.
+
+| File | plain `lean` | `lean` peak RSS | first (import) | steady | worker RSS |
+|---|---:|---:|---:|---:|---:|
+| ArctanTwoStep | 8.3 s | 3,084 MiB | 8.5 s (7.1 s) | 0.66 s | 3,111 MiB |
+| Power | 9.7 s | 3,423 MiB | 8.7 s (7.7 s) | 0.35 s | 3,434 MiB |
+| SinLog (after Power) | 8.2 s | 3,425 MiB | 0.42 s (none) | 0.45 s | 3,446 MiB |
+| ScaledPower | 7.3 s | 3,077 MiB | 7.1 s (6.0 s) | 0.32 s | 3,089 MiB |
+
+Kernel replay is 0.07–0.10 s of each steady request. Forty more checks of
+Power moved the worker from 3,430 to 3,440 MiB: no growth per request. The
+OSR wrapper (`checker/osr/`) answers a repeated `check-file` in about 0.5 s
+end to end.
 
 ## Known limits
 
 - Elaborating a request runs its metaprograms (`#eval`, tactics, macros) in
   the worker, exactly as plain `lean` would. A metaprogram can mutate global
-  `IO.Ref`s and so influence later requests in the same worker, or do
-  anything the process can. Kernel replay and the axiom audit keep a leaked
-  state from turning into an accepted false proof; they do not make the
-  worker a sandbox.
+  `IO.Ref`s and so influence later requests in the same worker, read the
+  worker's standard input from another thread, or do anything the process
+  can. Kernel replay and the axiom audit keep leaked state from turning
+  into an accepted false proof; they do not make the worker a sandbox.
 - `#exit` ends elaboration; text after it is not checked. A caller that
-  expects particular theorems must look for them in the response.
+  expects particular theorems must look for them in `declarations`, and
+  should check their statements by its own means (a theorem with the right
+  name may state something else).
+- Rebuild detection compares sizes and modification times, not contents.
+- A worker holds about 3 GB for as long as it lives; one header at a time.
+- The supervisor's time limit covers the import, so a first request needs a
+  generous one.
+- No statement check: Verin would want to send the statements it expects
+  and have the checker confirm that the named theorems state exactly them.
