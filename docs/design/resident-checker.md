@@ -115,7 +115,7 @@ rejection, a new axiom, `X uses [sorryAx]`, a time limit, a crashed worker).
 (private names of a `module` file without their mangling). `import_ms` is
 present only when the request started a worker.
 
-### Expected statements (proposed 2026-12-21, not approved)
+### Expected statements (approved 2026-12-21)
 
 ```json
 {"id": "3", "path": "/abs/Cert.lean",
