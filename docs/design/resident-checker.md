@@ -88,7 +88,7 @@ constant succeeds and no new constant replaces an existing one; no new
 does `native_decide`, which on 4.36 adds an auxiliary axiom
 (`n._native.native_decide.ax_1`) per use.
 
-## Proposed interface (not approved)
+## Interface (approved 2026-12-21)
 
 One JSON object per line on standard input; one per line on standard output,
 in order.
@@ -117,7 +117,7 @@ present only when the request started a worker.
 
 ## Measurements (2026-12-21)
 
-Four module-form certificates from `osr-certbench/CertBench/modmode`,
+Four module-form OSR certificates (ArctanTwoStep, Power, ScaledPower, SinLog),
 `LEAN_NUM_THREADS=4`, on the shared 8-core machine at load 6–7, warm file
 cache. Plain `lean` is the fastest of two runs. "First" is the request that
 started the worker (import plus check); "steady" is the median of 5–10 more.
